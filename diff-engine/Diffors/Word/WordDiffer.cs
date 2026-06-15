@@ -1,3 +1,4 @@
+using DocumentFormat.OpenXml.ExtendedProperties;
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Wordprocessing;
 using DiffEngine.Models;
@@ -298,25 +299,35 @@ public sealed class WordDiffer : IDocDiffer
 
         foreach (var ansPara in ansBody.Elements<Paragraph>())
         {
-            string text = GetParaText(ansPara);
-            if (text.Length < 3) continue;
+            string paraText = GetParaText(ansPara);
+            if (paraText.Length < 3) continue;
 
-            var origPara = FindParaByText(origBody, text);
+            var origPara = FindParaByText(origBody, paraText);
             if (origPara == null) continue;
 
-            var origRpr = GetFirstRpr(origPara);
-            var ansRpr  = GetFirstRpr(ansPara);
+            // Build run-text → RunProperties map for the original paragraph
+            var origRunMap = BuildRunFormatMap(origPara);
 
-            var expected = new Dictionary<string, object?>();
-            DiffRpr(origRpr, ansRpr, expected);
-
-            if (expected.Count > 0)
+            foreach (var ansRun in ansPara.Elements<Run>())
             {
+                string runText = string.Concat(ansRun.Descendants<DocumentFormat.OpenXml.Wordprocessing.Text>()
+                    .Select(t => t.Text)).Trim();
+                if (runText.Length < 2) continue;
+
+                origRunMap.TryGetValue(runText, out var origRpr);
+                var ansRpr = ansRun.RunProperties;
+
+                var expected = new Dictionary<string, object?>();
+                DiffRpr(origRpr, ansRpr, expected);
+                if (expected.Count == 0) continue;
+
+                // Prefer the run's own text as find_text (more precise than full paragraph)
+                string findText = Truncate(runText, 100);
                 return new DiffResult(
                     "word_range_format",
-                    new() { ["find_text"] = Truncate(text, 100), ["expected"] = expected },
+                    new() { ["find_text"] = findText, ["expected"] = expected },
                     Confidence: 0.85,
-                    ManualReviewHint: text.Length > 80
+                    ManualReviewHint: runText.Length > 80
                         ? "find_text was truncated; narrow it to a unique substring"
                         : null
                 );
@@ -325,8 +336,18 @@ public sealed class WordDiffer : IDocDiffer
         return null;
     }
 
-    private static RunProperties? GetFirstRpr(Paragraph para)
-        => para.Elements<Run>().FirstOrDefault()?.RunProperties;
+    private static Dictionary<string, RunProperties?> BuildRunFormatMap(Paragraph para)
+    {
+        var map = new Dictionary<string, RunProperties?>(StringComparer.Ordinal);
+        foreach (var run in para.Elements<Run>())
+        {
+            string text = string.Concat(run.Descendants<DocumentFormat.OpenXml.Wordprocessing.Text>()
+                .Select(t => t.Text)).Trim();
+            if (text.Length > 0 && !map.ContainsKey(text))
+                map[text] = run.RunProperties;
+        }
+        return map;
+    }
 
     private static void DiffRpr(RunProperties? orig, RunProperties? ans, Dictionary<string, object?> expected)
     {
@@ -372,6 +393,14 @@ public sealed class WordDiffer : IDocDiffer
             if (!string.IsNullOrEmpty(a) && !string.Equals(o?.Trim(), a.Trim(), StringComparison.OrdinalIgnoreCase))
                 return new DiffResult("word_file_property", new() { ["property"] = prop, ["expected"] = a });
         }
+
+        // Company lives in app.xml (ExtendedFilePropertiesPart), not core props
+        string? origCompany = orig.ExtendedFilePropertiesPart?.Properties?.Company?.Text;
+        string? ansCompany  = ans.ExtendedFilePropertiesPart?.Properties?.Company?.Text;
+        if (!string.IsNullOrEmpty(ansCompany) &&
+            !string.Equals(origCompany?.Trim(), ansCompany.Trim(), StringComparison.OrdinalIgnoreCase))
+            return new DiffResult("word_file_property", new() { ["property"] = "company", ["expected"] = ansCompany });
+
         return null;
     }
 
