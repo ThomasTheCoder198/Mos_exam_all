@@ -19,6 +19,7 @@ public sealed class ExcelDiffer : IDocDiffer
         results.Add(DetectPrintArea(orig, ans));
         results.Add(DetectFreeze(orig, ans));
         results.Add(DetectFilter(orig, ans));
+        results.Add(DetectSort(orig, ans));
         results.Add(DetectCellValue(orig, ans));
         results.Add(DetectTable(orig, ans));
         results.Add(DetectCellFormat(orig, ans));
@@ -173,45 +174,167 @@ public sealed class ExcelDiffer : IDocDiffer
 
     // ─── AutoFilter ───────────────────────────────────────────────────────────
 
+    private record FilterInfo(string SheetName, string? Criteria, string? ColumnHeader, string? TableName);
+
     private static DiffResult? DetectFilter(SpreadsheetDocument orig, SpreadsheetDocument ans)
     {
-        var origFilters = GetFiltersPresent(orig);
-        var ansFilters  = GetFiltersPresent(ans);
+        var origKeys = GetFilterSheetNames(orig);
+        var ansFilters = GetFilterInfos(ans);
 
-        foreach (var kvp in ansFilters)
+        foreach (var fi in ansFilters)
         {
-            if (!origFilters.ContainsKey(kvp.Key))
-            {
-                var cp = new Dictionary<string, object?> { ["sheet"] = kvp.Key };
-                if (!string.IsNullOrEmpty(kvp.Value)) cp["criteria"] = kvp.Value;
-                return new DiffResult(
-                    "excel_filter", cp, Confidence: 0.85,
-                    ManualReviewHint: "Add 'column' and 'table' (if applicable) from the exam file structure"
-                );
-            }
+            if (origKeys.Contains(fi.SheetName)) continue;
+
+            var cp = new Dictionary<string, object?> { ["sheet"] = fi.SheetName };
+            if (!string.IsNullOrEmpty(fi.ColumnHeader)) cp["column"] = fi.ColumnHeader;
+            if (!string.IsNullOrEmpty(fi.Criteria))     cp["criteria"] = fi.Criteria;
+            if (!string.IsNullOrEmpty(fi.TableName))    cp["table"] = fi.TableName;
+
+            bool needsHint = string.IsNullOrEmpty(fi.ColumnHeader);
+            return new DiffResult(
+                "excel_filter", cp, Confidence: needsHint ? 0.75 : 0.9,
+                ManualReviewHint: needsHint ? "Add 'column' header name from the sheet" : null
+            );
         }
         return null;
     }
 
-    private static Dictionary<string, string> GetFiltersPresent(SpreadsheetDocument doc)
+    private static HashSet<string> GetFilterSheetNames(SpreadsheetDocument doc)
     {
-        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var sheets = doc.WorkbookPart?.Workbook.Sheets?.Elements<Sheet>().ToList() ?? [];
+        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var sheet in doc.WorkbookPart?.Workbook.Sheets?.Elements<Sheet>() ?? Enumerable.Empty<Sheet>())
+        {
+            if (sheet.Id?.Value is not string id) continue;
+            var wsPart = doc.WorkbookPart?.GetPartById(id) as WorksheetPart;
+            if (wsPart?.Worksheet.Elements<AutoFilter>().Any() == true)
+                result.Add(sheet.Name?.Value ?? string.Empty);
+        }
+        return result;
+    }
+
+    private static List<FilterInfo> GetFilterInfos(SpreadsheetDocument doc)
+    {
+        var result  = new List<FilterInfo>();
+        var ss      = GetSharedStrings(doc);
+        var sheets  = doc.WorkbookPart?.Workbook.Sheets?.Elements<Sheet>().ToList() ?? [];
 
         foreach (var sheet in sheets)
         {
-            string? id = sheet.Id?.Value;
-            if (id == null) continue;
+            if (sheet.Id?.Value is not string id) continue;
             string sheetName = sheet.Name?.Value ?? string.Empty;
-
             var wsPart = doc.WorkbookPart?.GetPartById(id) as WorksheetPart;
             if (wsPart == null) continue;
 
             var af = wsPart.Worksheet.Elements<AutoFilter>().FirstOrDefault();
             if (af == null) continue;
 
+            // Which column has the active filter criteria?
+            var filterCol = af.Elements<FilterColumn>().FirstOrDefault();
+            int? colId = (int?)filterCol?.ColumnId?.Value; // 0-based offset from AutoFilter start col
+
+            // Resolve the column letter from the filter ref (e.g. "A1:F11" → start col A)
+            string? colHeader = null;
+            if (colId.HasValue && af.Reference?.Value is string afRef)
+            {
+                string startCol = new string(afRef.TakeWhile(char.IsLetter).ToArray());
+                int startIdx = ColLetterToIndex(startCol);
+                string targetLetter = ColIndexToLetter(startIdx + colId.Value);
+                colHeader = GetHeaderInRow1(wsPart, targetLetter, ss);
+            }
+
             string criteria = af.Descendants<Filter>().FirstOrDefault()?.Val?.Value ?? string.Empty;
-            result[sheetName] = criteria;
+
+            // Check if the filter sits on a table
+            string? tableName = null;
+            foreach (var tblPart in wsPart.TableDefinitionParts)
+            {
+                string tblRef = tblPart.Table.Reference?.Value ?? string.Empty;
+                if (!string.IsNullOrEmpty(tblRef) && tblRef.Equals(af.Reference?.Value, StringComparison.OrdinalIgnoreCase))
+                {
+                    tableName = tblPart.Table.Name?.Value;
+                    break;
+                }
+            }
+
+            result.Add(new FilterInfo(sheetName, criteria, colHeader, tableName));
+        }
+        return result;
+    }
+
+    // ─── Sort ─────────────────────────────────────────────────────────────────
+
+    private static DiffResult? DetectSort(SpreadsheetDocument orig, SpreadsheetDocument ans)
+    {
+        var ss = GetSharedStrings(ans);
+        foreach (var sheet in ans.WorkbookPart?.Workbook.Sheets?.Elements<Sheet>() ?? Enumerable.Empty<Sheet>())
+        {
+            if (sheet.Id?.Value is not string id) continue;
+            string sheetName = sheet.Name?.Value ?? string.Empty;
+
+            var ansPart = ans.WorkbookPart?.GetPartById(id) as WorksheetPart;
+            if (ansPart == null) continue;
+
+            var ansSort = ansPart.Worksheet.Elements<SortState>().FirstOrDefault();
+            if (ansSort == null) continue;
+
+            var origSheet = orig.WorkbookPart?.Workbook.Sheets?.Elements<Sheet>()
+                .FirstOrDefault(s => string.Equals(s.Name?.Value, sheetName, StringComparison.OrdinalIgnoreCase));
+            var origPart = origSheet?.Id?.Value is string origId
+                ? orig.WorkbookPart?.GetPartById(origId) as WorksheetPart
+                : null;
+            var origSort = origPart?.Worksheet.Elements<SortState>().FirstOrDefault();
+
+            if (ansSort.OuterXml == origSort?.OuterXml) continue;
+
+            var condition  = ansSort.Elements<SortCondition>().FirstOrDefault();
+            bool descending = condition?.Descending?.Value == true;
+
+            string? colHeader = null;
+            if (condition?.Reference?.Value is string colRef)
+            {
+                string colLetter = new string(colRef.TakeWhile(char.IsLetter).ToArray()).ToUpperInvariant();
+                colHeader = GetHeaderInRow1(ansPart, colLetter, ss) ?? colLetter;
+            }
+
+            var cp = new Dictionary<string, object?> { ["sheet"] = sheetName };
+            if (colHeader != null) cp["sort_field"] = colHeader;
+            cp["order"] = descending ? "descending" : "ascending";
+
+            return new DiffResult(
+                "excel_sort", cp, Confidence: colHeader != null ? 0.9 : 0.7,
+                ManualReviewHint: colHeader == null ? "Verify sort_field column name from the sheet header row" : null
+            );
+        }
+        return null;
+    }
+
+    // ─── Column / header helpers ──────────────────────────────────────────────
+
+    private static string? GetHeaderInRow1(WorksheetPart wsPart, string colLetter, List<string> ss)
+    {
+        string target = colLetter.ToUpperInvariant() + "1";
+        var cell = wsPart.Worksheet.Descendants<Cell>()
+            .FirstOrDefault(c => string.Equals(c.CellReference?.Value, target, StringComparison.OrdinalIgnoreCase));
+        return cell != null ? ResolveCellValue(cell, ss) : null;
+    }
+
+    private static int ColLetterToIndex(string col)
+    {
+        int idx = 0;
+        foreach (char c in col.ToUpperInvariant())
+            idx = idx * 26 + (c - 'A' + 1);
+        return idx - 1; // 0-based
+    }
+
+    private static string ColIndexToLetter(int idx)
+    {
+        string result = string.Empty;
+        idx++; // 1-based
+        while (idx > 0)
+        {
+            idx--;
+            result = (char)('A' + idx % 26) + result;
+            idx /= 26;
         }
         return result;
     }

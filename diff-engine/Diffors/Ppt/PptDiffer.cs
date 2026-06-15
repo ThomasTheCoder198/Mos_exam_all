@@ -63,42 +63,126 @@ public sealed class PptDiffer : IDocDiffer
         bool allHaveNow = ansTransitions.All(t => t.HasTransition) && ansTransitions.Count > 0;
         if (allHadNone && allHaveNow)
         {
+            // All slides got the same transition — take the first one's details
+            var sample  = ansTransitions.FirstOrDefault(t => t.HasTransition);
+            var cp      = new Dictionary<string, object?> { ["apply_to"] = "all" };
+            if (sample?.Type != null)         cp["type"]          = sample.Type;
+            if (sample?.EffectOption != null) cp["effect_option"] = sample.EffectOption;
+            if (sample?.DurationSec != null)  cp["duration"]      = sample.DurationSec;
+
+            bool hasType = sample?.Type != null;
             return new DiffResult(
-                "ppt_transition",
-                new() { ["apply_to"] = "all" },
-                Confidence: 0.9,
-                ManualReviewHint: "Add entry_effect integer (PpEntryEffect enum) if a specific transition type must be checked"
+                "ppt_transition", cp, Confidence: hasType ? 0.95 : 0.9,
+                ManualReviewHint: hasType ? null : "Verify transition type manually (newer Office effects use extension namespaces)"
             );
         }
 
         for (int i = 0; i < Math.Min(origTransitions.Count, ansTransitions.Count); i++)
         {
-            if (!origTransitions[i].HasTransition && ansTransitions[i].HasTransition)
-            {
-                return new DiffResult(
-                    "ppt_transition",
-                    new() { ["apply_to"] = (object)(i + 1) },
-                    Confidence: 0.85,
-                    ManualReviewHint: "Add entry_effect integer if specific transition type must be checked"
-                );
-            }
+            if (origTransitions[i].HasTransition || !ansTransitions[i].HasTransition) continue;
+
+            var ti  = ansTransitions[i];
+            var cp  = new Dictionary<string, object?> { ["apply_to"] = (object)(i + 1) };
+            if (ti.Type != null)         cp["type"]          = ti.Type;
+            if (ti.EffectOption != null) cp["effect_option"] = ti.EffectOption;
+            if (ti.DurationSec != null)  cp["duration"]      = ti.DurationSec;
+
+            return new DiffResult(
+                "ppt_transition", cp, Confidence: ti.Type != null ? 0.9 : 0.85,
+                ManualReviewHint: ti.Type == null ? "Verify transition type manually" : null
+            );
         }
 
         return null;
     }
 
-    private record SlideTransitionInfo(bool HasTransition);
+    private record SlideTransitionInfo(bool HasTransition, string? Type, string? EffectOption, double? DurationSec);
 
     private static List<SlideTransitionInfo> GetSlideTransitions(PresentationDocument doc)
     {
         var result = new List<SlideTransitionInfo>();
         foreach (var rId in GetSlideRIds(doc))
         {
-            var slidePart = doc.PresentationPart?.GetPartById(rId) as SlidePart;
-            bool hasTransition = slidePart?.Slide.Descendants<Transition>().Any() ?? false;
-            result.Add(new(hasTransition));
+            var slidePart  = doc.PresentationPart?.GetPartById(rId) as SlidePart;
+            var transition = slidePart?.Slide.Descendants<Transition>().FirstOrDefault();
+            if (transition == null) { result.Add(new(false, null, null, null)); continue; }
+
+            (string? type, string? effectOption) = ReadTransitionType(transition);
+            double? dur = ReadTransitionDuration(transition);
+            result.Add(new(true, type, effectOption, dur));
         }
         return result;
+    }
+
+    private static (string? Type, string? EffectOption) ReadTransitionType(Transition transition)
+    {
+        // First meaningful child (skip sound/extLst) → transition type name
+        var typeEl = transition.ChildElements
+            .FirstOrDefault(e => e.LocalName is not ("extLst" or "sndAc" or "snd"));
+        if (typeEl == null) return (null, null);
+
+        string typeName     = TransitionLocalNameToType(typeEl.LocalName);
+        string? dir         = typeEl.GetAttribute("dir",    string.Empty).Value;
+        string? orient      = typeEl.GetAttribute("orient", string.Empty).Value;
+        string? effectOption = DirToEffectOption(typeEl.LocalName, dir, orient);
+        return (typeName, effectOption);
+    }
+
+    private static string TransitionLocalNameToType(string localName) => localName switch
+    {
+        "fade"      => "Fade",
+        "push"      => "Push",
+        "wipe"      => "Wipe",
+        "split"     => "Split",
+        "wheel"     => "Wheel",
+        "zoom"      => "Zoom",
+        "cover"     => "Cover",
+        "pull"      => "Uncover",
+        "cut"       => "Cut",
+        "strips"    => "Strips",
+        "blinds"    => "Blinds",
+        "checker"   => "Checker",
+        "comb"      => "Comb",
+        "dissolve"  => "Dissolve",
+        "diamond"   => "Diamond",
+        "newsflash" => "Newsflash",
+        "plus"      => "Plus",
+        "randomBar" => "RandomBars",
+        "random"    => "Random",
+        "wedge"     => "Wedge",
+        // Office 2010+ extension elements (p14: namespace) fall through to raw name
+        _           => localName,
+    };
+
+    private static string? DirToEffectOption(string localName, string? dir, string? orient)
+    {
+        if (localName == "split")
+        {
+            return (orient?.ToLowerInvariant(), dir?.ToLowerInvariant()) switch
+            {
+                ("vert",  "in")  => "VerticalIn",
+                ("vert",  "out") => "VerticalOut",
+                ("horiz", "in")  => "HorizontalIn",
+                ("horiz", "out") => "HorizontalOut",
+                _                => orient,
+            };
+        }
+
+        return dir?.ToLowerInvariant() switch
+        {
+            "l" => "FromLeft",
+            "r" => "FromRight",
+            "u" => "FromTop",
+            "d" => "FromBottom",
+            _   => string.IsNullOrEmpty(dir) ? null : dir,
+        };
+    }
+
+    private static double? ReadTransitionDuration(Transition transition)
+    {
+        string? durStr = transition.GetAttribute("dur", string.Empty).Value;
+        if (string.IsNullOrEmpty(durStr)) return null;
+        return double.TryParse(durStr, out double ms) ? Math.Round(ms / 1000.0, 1) : null;
     }
 
     // ─── Sections ─────────────────────────────────────────────────────────────
@@ -236,21 +320,24 @@ public sealed class PptDiffer : IDocDiffer
                 ["slide_index"] = (object)anim.SlideIndex,
                 ["shape_name"]  = anim.ShapeName,
             };
-            if (anim.DurationSec.HasValue) cp["duration"] = anim.DurationSec.Value;
+            if (anim.EffectType != null)   cp["effect_type"] = anim.EffectType;
+            if (anim.Direction  != null)   cp["direction"]   = anim.Direction;
+            if (anim.DurationSec.HasValue) cp["duration"]    = anim.DurationSec.Value;
 
+            bool hasType = anim.EffectType != null;
             return new DiffResult(
-                "ppt_animation", cp, Confidence: 0.7,
-                ManualReviewHint: "Add effect_type (e.g. fly_in) and direction (e.g. from_left) from PowerPoint's Animation panel"
+                "ppt_animation", cp, Confidence: hasType ? 0.85 : 0.7,
+                ManualReviewHint: hasType ? null : "Verify effect_type and direction from PowerPoint's Animation panel"
             );
         }
         return null;
     }
 
-    private record AnimInfo(int SlideIndex, string ShapeName, double? DurationSec);
+    private record AnimInfo(int SlideIndex, string ShapeName, string? EffectType, string? Direction, double? DurationSec);
 
     private static List<AnimInfo> GetAnimatedShapes(PresentationDocument doc)
     {
-        var result   = new List<AnimInfo>();
+        var result    = new List<AnimInfo>();
         var slideRIds = GetSlideRIds(doc);
 
         for (int i = 0; i < slideRIds.Count; i++)
@@ -261,7 +348,6 @@ public sealed class PptDiffer : IDocDiffer
             var timing = slidePart.Slide.Timing;
             if (timing == null) continue;
 
-            // Shape ID → Name map from the slide's shape tree
             var shapeMap = new Dictionary<uint, string>();
             foreach (var shape in slidePart.Slide.CommonSlideData?.ShapeTree?.Elements<Shape>() ?? [])
             {
@@ -270,34 +356,86 @@ public sealed class PptDiffer : IDocDiffer
                 if (sid.HasValue && nm != null) shapeMap[sid.Value] = nm;
             }
 
-            // ShapeTarget elements in timing identify which shapes are animated
             foreach (var spTgt in timing.Descendants<ShapeTarget>())
             {
-                // spid attribute maps to the shape's cNvPr id
-                uint? shapeId = null;
                 string spidStr = spTgt.GetAttribute("spid", string.Empty).Value;
-                if (uint.TryParse(spidStr, out uint sid)) shapeId = sid;
-                if (shapeId == null) continue;
+                if (!uint.TryParse(spidStr, out uint sid)) continue;
 
-                string shapeName = shapeMap.GetValueOrDefault(shapeId.Value, $"Shape {shapeId}");
-                double? dur      = FindAnimDuration(spTgt);
-                result.Add(new AnimInfo(i + 1, shapeName, dur));
-                break; // one animation per slide is enough to confirm the detector fired
+                string shapeName = shapeMap.GetValueOrDefault(sid, $"Shape {sid}");
+
+                // Walk up to find the CommonTimeNode that carries preset info
+                var animCtn = spTgt.Ancestors<CommonTimeNode>()
+                    .FirstOrDefault(c => c.PresetId?.Value > 0);
+
+                string? effectType = null;
+                string? direction  = null;
+                double? dur        = null;
+
+                if (animCtn != null)
+                {
+                    uint   presetId      = animCtn.PresetId?.Value ?? 0;
+                    int    presetSubtype = animCtn.PresetSubtype?.Value ?? 0;
+                    string presetClass   = animCtn.PresetClass?.InnerText ?? string.Empty;
+                    effectType = PresetIdToEffectType(presetId, presetClass);
+                    direction  = PresetSubtypeToDirection(presetId, presetSubtype);
+                    string? durStr = animCtn.Duration?.Value;
+                    if (!string.IsNullOrEmpty(durStr) && durStr != "indefinite"
+                        && double.TryParse(durStr, out double ms) && ms is > 0 and < 1_000_000)
+                        dur = Math.Round(ms / 1000.0, 1);
+                }
+
+                result.Add(new AnimInfo(i + 1, shapeName, effectType, direction, dur));
+                break; // one per slide is enough to confirm the detector fired
             }
         }
         return result;
     }
 
-    private static double? FindAnimDuration(ShapeTarget spTgt)
+    // ECMA-376 Part 4 preset IDs (most common entrance effects)
+    private static string? PresetIdToEffectType(uint presetId, string presetClass)
     {
-        foreach (var ctn in spTgt.Ancestors<CommonTimeNode>())
+        bool exit = presetClass.Equals("exit", StringComparison.OrdinalIgnoreCase);
+        return presetId switch
         {
-            string? durStr = ctn.Duration?.Value;
-            if (string.IsNullOrEmpty(durStr) || durStr == "indefinite") continue;
-            if (double.TryParse(durStr, out double ms) && ms > 0 && ms < 1_000_000)
-                return ms / 1000.0;
-        }
-        return null;
+            1  => "appear",
+            2  => exit ? "fly_out"     : "fly_in",
+            3  => exit ? "float_out"   : "float_in",
+            10 => "fade",
+            11 => "blinds",
+            12 => "box",
+            13 => "checkerboard",
+            15 => exit ? "crawl_out"   : "crawl_in",
+            17 => "dissolve_in",
+            21 => exit ? "peek_out"    : "peek_in",
+            22 => "plus",
+            23 => "random_bars",
+            26 => "split",
+            27 => "strips",
+            28 => "swivel",
+            29 => "wedge",
+            30 => "wheel",
+            31 => "wipe",
+            32 => exit ? "zoom_out"    : "zoom_in",
+            _  => null,
+        };
+    }
+
+    // presetSubtype for fly_in/fly_out (presetID 2)
+    private static string? PresetSubtypeToDirection(uint presetId, int subtype)
+    {
+        if (presetId != 2) return null; // direction only applies to fly_in/out
+        return subtype switch
+        {
+            4   => "from_bottom",
+            8   => "from_left",
+            16  => "from_right",
+            32  => "from_top",
+            64  => "from_top_right",
+            128 => "from_top_left",
+            256 => "from_bottom_right",
+            512 => "from_bottom_left",
+            _   => null,
+        };
     }
 
     // ─── Shape Effects ────────────────────────────────────────────────────────
