@@ -1,0 +1,740 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Gemtrix — DiffEngine & GradingAgent Architecture</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #0d1117; color: #c9d1d9; font-family: 'Segoe UI', system-ui, sans-serif; font-size: 14px; line-height: 1.6; }
+
+  h1 { font-size: 24px; font-weight: 700; color: #f0f6fc; }
+  h2 { font-size: 18px; font-weight: 600; color: #f0f6fc; margin-bottom: 12px; }
+  h3 { font-size: 14px; font-weight: 600; color: #e6edf3; margin-bottom: 8px; }
+
+  .page { max-width: 1200px; margin: 0 auto; padding: 32px 24px; }
+
+  /* ─── Header ─── */
+  .header { text-align: center; margin-bottom: 48px; padding-bottom: 24px; border-bottom: 1px solid #21262d; }
+  .header .subtitle { color: #8b949e; margin-top: 6px; font-size: 15px; }
+  .badge { display: inline-block; padding: 2px 10px; border-radius: 12px; font-size: 11px; font-weight: 600; margin-left: 8px; vertical-align: middle; }
+  .badge-green  { background: #1f4c2e; color: #3fb950; border: 1px solid #3fb950; }
+  .badge-blue   { background: #1b3a5c; color: #58a6ff; border: 1px solid #58a6ff; }
+  .badge-orange { background: #4c2e00; color: #e3b341; border: 1px solid #e3b341; }
+  .badge-purple { background: #2d1c4e; color: #bc8cff; border: 1px solid #bc8cff; }
+  .badge-red    { background: #4c1d1d; color: #f85149; border: 1px solid #f85149; }
+
+  /* ─── Section ─── */
+  .section { margin-bottom: 48px; }
+
+  /* ─── Cards ─── */
+  .card { background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 20px; }
+  .card + .card { margin-top: 16px; }
+
+  /* ─── Big Diagram ─── */
+  .big-flow { display: flex; align-items: center; gap: 0; flex-wrap: wrap; }
+  .flow-node { background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 16px 20px; min-width: 160px; text-align: center; }
+  .flow-node .node-label { font-size: 11px; color: #8b949e; margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.5px; }
+  .flow-node .node-title { font-size: 15px; font-weight: 600; color: #f0f6fc; }
+  .flow-node .node-sub { font-size: 11px; color: #8b949e; margin-top: 4px; }
+  .flow-node.accent-green { border-color: #3fb950; background: #0d2118; }
+  .flow-node.accent-blue  { border-color: #58a6ff; background: #0c1e34; }
+  .flow-node.accent-orange { border-color: #e3b341; background: #211600; }
+  .flow-node.accent-purple { border-color: #bc8cff; background: #190f2e; }
+  .flow-node.accent-red   { border-color: #f85149; background: #2d0000; }
+  .arrow { color: #484f58; font-size: 22px; padding: 0 8px; display: flex; align-items: center; }
+  .arrow-down { color: #484f58; font-size: 22px; text-align: center; padding: 4px 0; }
+
+  /* ─── Two-column layouts ─── */
+  .col-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .col-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 16px; }
+  @media (max-width: 800px) { .col-2, .col-3 { grid-template-columns: 1fr; } .big-flow { flex-direction: column; } .arrow { transform: rotate(90deg); } }
+
+  /* ─── Code block ─── */
+  pre { background: #010409; border: 1px solid #21262d; border-radius: 8px; padding: 14px 16px; overflow-x: auto; font-size: 12px; line-height: 1.7; color: #c9d1d9; font-family: 'Consolas', 'JetBrains Mono', monospace; }
+  code { font-family: 'Consolas', 'JetBrains Mono', monospace; font-size: 12px; }
+  .kw { color: #ff7b72; }
+  .str { color: #a5d6ff; }
+  .num { color: #79c0ff; }
+  .cmt { color: #8b949e; }
+  .fn { color: #d2a8ff; }
+  .cls { color: #ffa657; }
+  .op { color: #79c0ff; }
+
+  /* ─── Checker table ─── */
+  .checker-grid { display: grid; gap: 8px; }
+  .checker-row { display: flex; align-items: center; gap: 10px; padding: 8px 12px; background: #0d1117; border: 1px solid #21262d; border-radius: 6px; }
+  .checker-type { font-family: monospace; font-size: 12px; color: #a5d6ff; min-width: 230px; flex-shrink: 0; }
+  .checker-impl { font-size: 12px; color: #c9d1d9; flex: 1; }
+  .checker-tag { font-size: 10px; padding: 1px 7px; border-radius: 10px; font-weight: 600; white-space: nowrap; }
+  .tag-com  { background: #1f4c2e; color: #3fb950; border: 1px solid #3fb950; }
+  .tag-xml  { background: #1b3a5c; color: #58a6ff; border: 1px solid #58a6ff; }
+  .tag-fs   { background: #4c2e00; color: #e3b341; border: 1px solid #e3b341; }
+
+  /* ─── Detector table ─── */
+  .detector-section { margin-bottom: 24px; }
+  .detector-header { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+  .app-icon { width: 32px; height: 32px; border-radius: 6px; display: flex; align-items: center; justify-content: center; font-size: 16px; flex-shrink: 0; }
+  .app-icon-word  { background: #1b3a5c; }
+  .app-icon-excel { background: #1f4c2e; }
+  .app-icon-ppt   { background: #4c2e00; }
+  .detector-list { display: flex; flex-wrap: wrap; gap: 6px; }
+  .det-chip { font-size: 11px; font-family: monospace; padding: 3px 9px; border-radius: 10px; background: #21262d; border: 1px solid #30363d; color: #c9d1d9; }
+
+  /* ─── Divider ─── */
+  hr { border: none; border-top: 1px solid #21262d; margin: 32px 0; }
+
+  /* ─── Warning/info box ─── */
+  .callout { border-radius: 8px; padding: 12px 16px; font-size: 13px; margin-top: 12px; }
+  .callout-blue   { background: #0c1e34; border-left: 3px solid #58a6ff; }
+  .callout-yellow { background: #211600; border-left: 3px solid #e3b341; }
+  .callout-green  { background: #0d2118; border-left: 3px solid #3fb950; }
+
+  /* ─── Confidence pill ─── */
+  .conf { font-size: 10px; font-weight: 700; padding: 1px 7px; border-radius: 8px; margin-left: 6px; }
+  .conf-high   { background: #1f4c2e; color: #3fb950; }
+  .conf-medium { background: #4c2e00; color: #e3b341; }
+  .conf-low    { background: #4c1d1d; color: #f85149; }
+
+  /* ─── Tabs ─── */
+  .tabs { display: flex; border-bottom: 1px solid #21262d; margin-bottom: 20px; }
+  .tab { padding: 8px 18px; cursor: pointer; color: #8b949e; border-bottom: 2px solid transparent; font-size: 13px; transition: color .15s; }
+  .tab.active { color: #58a6ff; border-bottom-color: #58a6ff; }
+
+  /* ─── Timeline ─── */
+  .timeline { position: relative; padding-left: 28px; }
+  .timeline::before { content: ''; position: absolute; left: 9px; top: 0; bottom: 0; width: 2px; background: #21262d; }
+  .tl-item { position: relative; margin-bottom: 20px; }
+  .tl-dot { position: absolute; left: -23px; top: 4px; width: 10px; height: 10px; border-radius: 50%; border: 2px solid #58a6ff; background: #0d1117; }
+  .tl-label { font-size: 11px; color: #8b949e; margin-bottom: 2px; text-transform: uppercase; letter-spacing: 0.4px; }
+  .tl-content { color: #c9d1d9; }
+  .tl-code { font-family: monospace; font-size: 12px; color: #a5d6ff; }
+
+  /* ─── Stat boxes ─── */
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 24px; }
+  .stat-box { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 14px 16px; text-align: center; }
+  .stat-num { font-size: 28px; font-weight: 700; color: #58a6ff; }
+  .stat-label { font-size: 11px; color: #8b949e; margin-top: 2px; }
+  @media (max-width: 600px) { .stats { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <!-- ═══ HEADER ═══ -->
+  <div class="header">
+    <h1>Gemtrix — Reference-Based Grading Architecture</h1>
+    <p class="subtitle">DiffEngine &amp; GradingAgent — cách hai hệ thống phối hợp với nhau</p>
+  </div>
+
+  <!-- ═══ STATS ═══ -->
+  <div class="stats">
+    <div class="stat-box">
+      <div class="stat-num">2</div>
+      <div class="stat-label">Executables</div>
+    </div>
+    <div class="stat-box">
+      <div class="stat-num" style="color:#3fb950">56</div>
+      <div class="stat-label">Checkers (grading-agent)</div>
+    </div>
+    <div class="stat-box">
+      <div class="stat-num" style="color:#e3b341">52</div>
+      <div class="stat-label">Detectors (diff-engine)</div>
+    </div>
+    <div class="stat-box">
+      <div class="stat-num" style="color:#bc8cff">3</div>
+      <div class="stat-label">Office Apps Supported</div>
+    </div>
+  </div>
+
+  <!-- ═══ BIG PICTURE ═══ -->
+  <div class="section">
+    <h2>Big Picture — Luồng toàn hệ thống</h2>
+    <div class="card">
+      <p style="color:#8b949e; margin-bottom: 20px; font-size: 13px;">
+        Hai executable hoàn toàn tách biệt. <strong>DiffEngine</strong> chạy lúc <em>soạn đề</em> (offline, do admin),
+        <strong>GradingAgent</strong> chạy lúc <em>thi</em> (real-time, do Tauri). Chúng nói chuyện qua JSON schema chung.
+      </p>
+
+      <!-- Row 1: Authoring flow -->
+      <div style="margin-bottom: 8px;">
+        <div class="badge badge-orange">PHASE 1 — Soạn đề (Authoring)</div>
+      </div>
+      <div class="big-flow" style="margin-bottom: 24px; flex-wrap: wrap;">
+        <div class="flow-node">
+          <div class="node-label">Instructor</div>
+          <div class="node-title">📝 original.docx</div>
+          <div class="node-sub">File gốc (chưa làm)</div>
+        </div>
+        <div class="arrow">+</div>
+        <div class="flow-node">
+          <div class="node-label">Instructor</div>
+          <div class="node-title">✅ answer.docx</div>
+          <div class="node-sub">File đáp án (đã làm)</div>
+        </div>
+        <div class="arrow">→</div>
+        <div class="flow-node accent-blue">
+          <div class="node-label">.exe</div>
+          <div class="node-title">🔍 DiffEngine</div>
+          <div class="node-sub">Open XML SDK, no COM</div>
+        </div>
+        <div class="arrow">→</div>
+        <div class="flow-node accent-orange">
+          <div class="node-label">JSON Output</div>
+          <div class="node-title">📋 check_params</div>
+          <div class="node-sub">check_type + params</div>
+        </div>
+        <div class="arrow">→</div>
+        <div class="flow-node">
+          <div class="node-label">Admin</div>
+          <div class="node-title">🗄️ Database</div>
+          <div class="node-sub">Lưu vào câu hỏi</div>
+        </div>
+      </div>
+
+      <!-- Row 2: Exam flow -->
+      <div style="margin-bottom: 8px;">
+        <div class="badge badge-green">PHASE 2 — Thi (Runtime Grading)</div>
+      </div>
+      <div class="big-flow" style="flex-wrap: wrap;">
+        <div class="flow-node">
+          <div class="node-label">Student</div>
+          <div class="node-title">🎓 Làm bài thi</div>
+          <div class="node-sub">trên Office mở sẵn</div>
+        </div>
+        <div class="arrow">→</div>
+        <div class="flow-node accent-purple">
+          <div class="node-label">Tauri (Rust)</div>
+          <div class="node-title">🖥️ Desktop App</div>
+          <div class="node-sub">Save temp file + spawn</div>
+        </div>
+        <div class="arrow">→</div>
+        <div class="flow-node accent-green">
+          <div class="node-label">.exe</div>
+          <div class="node-title">⚡ GradingAgent</div>
+          <div class="node-sub">COM + Open XML</div>
+        </div>
+        <div class="arrow">→</div>
+        <div class="flow-node">
+          <div class="node-label">JSON</div>
+          <div class="node-title">📊 Results</div>
+          <div class="node-sub">passed[] per question</div>
+        </div>
+        <div class="arrow">→</div>
+        <div class="flow-node accent-orange">
+          <div class="node-label">Score</div>
+          <div class="node-title">🏆 1–1000</div>
+          <div class="node-sub">Certiport scale</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <hr>
+
+  <!-- ═══ DIFFENGINE ═══ -->
+  <div class="section">
+    <h2>🔍 DiffEngine — Cách hoạt động</h2>
+    <div class="callout callout-blue">
+      <strong>Mục đích:</strong> So sánh file gốc vs file đáp án, phát hiện <em>thay đổi gì</em>,
+      tự động sinh ra <code>check_type</code> + <code>check_params</code> — dùng làm luật chấm điểm.
+      Không cần Office cài đặt — chỉ dùng Open XML SDK đọc file .docx/.xlsx/.pptx trực tiếp.
+    </div>
+
+    <div class="col-2" style="margin-top: 16px;">
+      <!-- Input / Output -->
+      <div class="card">
+        <h3>CLI Interface</h3>
+        <pre><span class="cmt"># Usage</span>
+DiffEngine.exe \
+  <span class="str">--original</span> "Cabins.docx" \
+  <span class="str">--answer</span>   "Cabins_Task2.docx" \
+  <span class="str">--app</span>      <span class="str">word</span> \
+  <span class="str">--question-id</span> <span class="str">"q-uuid-123"</span>
+
+<span class="cmt"># Output JSON (stdout)</span>
+{
+  <span class="str">"question_id"</span>: <span class="str">"q-uuid-123"</span>,
+  <span class="str">"results"</span>: [
+    {
+      <span class="str">"check_type"</span>: <span class="str">"word_hyperlink"</span>,
+      <span class="str">"check_params"</span>: {
+        <span class="str">"find_text"</span>: <span class="str">"Lakewood"</span>,
+        <span class="str">"expected_url"</span>: <span class="str">"https://..."</span>
+      },
+      <span class="str">"confidence"</span>: <span class="num">1.0</span>
+    }
+  ],
+  <span class="str">"warnings"</span>: [],
+  <span class="str">"manual_review_required"</span>: <span class="kw">false</span>
+}</pre>
+      </div>
+
+      <!-- Architecture -->
+      <div class="card">
+        <h3>Class Hierarchy</h3>
+        <pre><span class="cls">IDocDiffer</span>               <span class="cmt">// interface</span>
+  └─ <span class="cls">DocDifferBase&lt;TDoc&gt;</span>   <span class="cmt">// abstract</span>
+       ├─ <span class="fn">OpenDoc</span>(path) → TDoc
+       ├─ <span class="fn">RunDetectors</span>(orig, ans)
+       │    └─ returns <span class="cls">IEnumerable&lt;DiffResult?&gt;</span>
+       └─ concrete classes:
+            ├─ <span class="cls">WordDiffer</span>    → TDoc = <span class="cls">WordprocessingDocument</span>
+            ├─ <span class="cls">ExcelDiffer</span>   → TDoc = <span class="cls">SpreadsheetDocument</span>
+            └─ <span class="cls">PptDiffer</span>     → TDoc = <span class="cls">PresentationDocument</span>
+
+<span class="cls">DiffUtils</span>               <span class="cmt">// static helpers</span>
+  ├─ <span class="fn">DetectFileProperty</span>()  <span class="cmt">// shared across 3 apps</span>
+  ├─ <span class="fn">IsAscending</span>()         <span class="cmt">// sort detection</span>
+  ├─ <span class="fn">IsDescending</span>()
+  └─ <span class="fn">Truncate</span>()
+
+<span class="cls">DiffResult</span>              <span class="cmt">// output per detected change</span>
+  ├─ CheckType           <span class="cmt">// e.g. "word_hyperlink"</span>
+  ├─ CheckParams         <span class="cmt">// Dict&lt;string, object?&gt;</span>
+  ├─ Confidence          <span class="cmt">// 0.7 – 1.0</span>
+  └─ ManualReviewHint?   <span class="cmt">// null nếu chắc chắn</span></pre>
+      </div>
+    </div>
+
+    <!-- Detectors per app -->
+    <div class="card" style="margin-top: 16px;">
+      <h3>Detectors — Battery chạy cho mỗi cặp file</h3>
+      <p style="color:#8b949e; font-size: 12px; margin-bottom: 16px;">Mỗi Differ chạy <em>tất cả</em> detectors, thu thập các kết quả non-null. Lý tưởng = đúng 1 kết quả per câu hỏi.</p>
+
+      <div class="detector-section">
+        <div class="detector-header">
+          <div class="app-icon app-icon-word">W</div>
+          <h3 style="margin:0">WordDiffer <span class="badge badge-blue">20 detectors</span></h3>
+        </div>
+        <div class="detector-list">
+          <span class="det-chip">DetectHyperlink</span>
+          <span class="det-chip">DetectFileProperty</span>
+          <span class="det-chip">DetectPageLayout</span>
+          <span class="det-chip">DetectSectionBreak</span>
+          <span class="det-chip">DetectBookmark</span>
+          <span class="det-chip">DetectFootnote</span>
+          <span class="det-chip">DetectEndnote</span>
+          <span class="det-chip">DetectToc</span>
+          <span class="det-chip">DetectHeaderFooter</span>
+          <span class="det-chip">DetectComment</span>
+          <span class="det-chip">DetectTrackChanges</span>
+          <span class="det-chip">DetectParagraphStyle</span>
+          <span class="det-chip">DetectImage</span>
+          <span class="det-chip">DetectSmartArt</span>
+          <span class="det-chip">DetectTable</span>
+          <span class="det-chip">DetectList</span>
+          <span class="det-chip">DetectRangeFormat</span>
+          <span class="det-chip">DetectFindText</span>
+          <span class="det-chip">DetectMailMerge</span>
+          <span class="det-chip">DetectDocumentProtection</span>
+        </div>
+      </div>
+
+      <div class="detector-section">
+        <div class="detector-header">
+          <div class="app-icon app-icon-excel">X</div>
+          <h3 style="margin:0">ExcelDiffer <span class="badge badge-green">16 detectors</span></h3>
+        </div>
+        <div class="detector-list">
+          <span class="det-chip">DetectNamedRange</span>
+          <span class="det-chip">DetectPrintArea</span>
+          <span class="det-chip">DetectFreeze</span>
+          <span class="det-chip">DetectFilter</span>
+          <span class="det-chip">DetectSort</span>
+          <span class="det-chip">DetectCellValue</span>
+          <span class="det-chip">DetectTable</span>
+          <span class="det-chip">DetectCellFormat</span>
+          <span class="det-chip">DetectConditionalFmt</span>
+          <span class="det-chip">DetectChart</span>
+          <span class="det-chip">DetectSparkline</span>
+          <span class="det-chip">DetectFileProperty</span>
+          <span class="det-chip">DetectSheet</span>
+          <span class="det-chip">DetectFormula</span>
+          <span class="det-chip">DetectPivotTable</span>
+          <span class="det-chip">DetectDataValidation</span>
+        </div>
+      </div>
+
+      <div class="detector-section">
+        <div class="detector-header">
+          <div class="app-icon app-icon-ppt">P</div>
+          <h3 style="margin:0">PptDiffer <span class="badge badge-orange">16 detectors</span></h3>
+        </div>
+        <div class="detector-list">
+          <span class="det-chip">DetectSlideCount</span>
+          <span class="det-chip">DetectTransition</span>
+          <span class="det-chip">DetectSection</span>
+          <span class="det-chip">DetectMedia</span>
+          <span class="det-chip">DetectSlideText</span>
+          <span class="det-chip">DetectMaster</span>
+          <span class="det-chip">DetectAnimation</span>
+          <span class="det-chip">DetectShapeEffect</span>
+          <span class="det-chip">DetectShapeGroup</span>
+          <span class="det-chip">DetectShapePosition</span>
+          <span class="det-chip">DetectChartInSlide</span>
+          <span class="det-chip">DetectTableInSlide</span>
+          <span class="det-chip">DetectZoom</span>
+          <span class="det-chip">DetectSmartArtInSlide</span>
+          <span class="det-chip">DetectFileProperty</span>
+          <span class="det-chip">DetectShapeFill</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Confidence system -->
+    <div class="card" style="margin-top: 16px;">
+      <h3>Confidence Score — Khi nào cần Manual Review</h3>
+      <div class="col-3">
+        <div>
+          <span class="conf conf-high">1.0</span>
+          <p style="margin-top: 8px; font-size: 12px; color: #8b949e;">Chắc chắn 100%. VD: Freeze pane, Print area, Named range, Track changes accepted.</p>
+        </div>
+        <div>
+          <span class="conf conf-medium">0.8–0.95</span>
+          <p style="margin-top: 8px; font-size: 12px; color: #8b949e;">Gần chắc. VD: Hyperlink, Page layout, Table style, Paragraph style. Nên review nhanh.</p>
+        </div>
+        <div>
+          <span class="conf conf-low">0.7</span>
+          <p style="margin-top: 8px; font-size: 12px; color: #8b949e;">Cần review. VD: Find text (removal), Chart (thiếu chart_type), Animation (thiếu direction).</p>
+        </div>
+      </div>
+      <div class="callout callout-yellow" style="margin-top: 12px;">
+        ⚠️ <code>manual_review_required = true</code> khi: 0 thay đổi phát hiện (volatile state như sort, filter view), hoặc có ManualReviewHint trong bất kỳ result nào.
+      </div>
+    </div>
+  </div>
+
+  <hr>
+
+  <!-- ═══ GRADING AGENT ═══ -->
+  <div class="section">
+    <h2>⚡ GradingAgent — Cách hoạt động</h2>
+    <div class="callout callout-green">
+      <strong>Mục đích:</strong> Chấm điểm real-time khi student submit. Nhận danh sách câu hỏi
+      (mỗi câu có <code>check_type</code> + <code>check_params</code>), kết nối Office đang mở qua COM,
+      kiểm tra từng điều kiện, trả về pass/fail per question.
+    </div>
+
+    <div class="col-2" style="margin-top: 16px;">
+      <!-- Input payload -->
+      <div class="card">
+        <h3>Input Payload (base64 JSON)</h3>
+        <pre>{
+  <span class="str">"session_id"</span>: <span class="str">"uuid"</span>,
+  <span class="str">"office_app"</span>: <span class="str">"word"</span>,
+  <span class="str">"temp_file_path"</span>:
+    <span class="str">"C:\\Temp\\mos_grading\\{id}\\exam.docx"</span>,
+  <span class="str">"questions"</span>: [
+    {
+      <span class="str">"id"</span>: <span class="str">"q-uuid-1"</span>,
+      <span class="str">"check_type"</span>: <span class="str">"word_hyperlink"</span>,
+      <span class="str">"check_params"</span>: {
+        <span class="str">"find_text"</span>: <span class="str">"Lakewood"</span>,
+        <span class="str">"expected_url"</span>: <span class="str">"https://..."</span>
+      }
+    },
+    {
+      <span class="str">"id"</span>: <span class="str">"q-uuid-2"</span>,
+      <span class="str">"check_type"</span>: <span class="str">"word_page_layout"</span>,
+      <span class="str">"check_params"</span>: {
+        <span class="str">"orientation"</span>: <span class="str">"landscape"</span>
+      }
+    }
+  ]
+}</pre>
+      </div>
+
+      <!-- Output -->
+      <div class="card">
+        <h3>Output (stdout JSON)</h3>
+        <pre>{
+  <span class="str">"session_id"</span>: <span class="str">"uuid"</span>,
+  <span class="str">"results"</span>: [
+    {
+      <span class="str">"question_id"</span>: <span class="str">"q-uuid-1"</span>,
+      <span class="str">"passed"</span>: <span class="kw">true</span>,
+      <span class="str">"detail"</span>: <span class="kw">null</span>
+    },
+    {
+      <span class="str">"question_id"</span>: <span class="str">"q-uuid-2"</span>,
+      <span class="str">"passed"</span>: <span class="kw">false</span>,
+      <span class="str">"detail"</span>: <span class="str">"Expected landscape, got portrait"</span>
+    }
+  ]
+}
+
+<span class="cmt">// Score = round(passed / total * 1000)</span>
+<span class="cmt">// Minimum = 1, Maximum = 1000</span></pre>
+      </div>
+    </div>
+
+    <!-- CheckerRouter flow -->
+    <div class="card" style="margin-top: 16px;">
+      <h3>Internal Flow — Program.cs → CheckerRouter → IChecker</h3>
+      <div class="timeline" style="margin-top: 12px;">
+        <div class="tl-item">
+          <div class="tl-dot"></div>
+          <div class="tl-label">Step 1 — Decode</div>
+          <div class="tl-content">Đọc <code>--payload &lt;base64&gt;</code>, decode → JSON → <code>GradePayload</code> object.</div>
+        </div>
+        <div class="tl-item">
+          <div class="tl-dot"></div>
+          <div class="tl-label">Step 2 — Route</div>
+          <div class="tl-content"><code>CheckerRouter</code> map <code class="tl-code">check_type</code> → <code>IChecker</code> singleton (case-insensitive Dictionary). Throw <code>NotSupportedException</code> nếu unknown type.</div>
+        </div>
+        <div class="tl-item">
+          <div class="tl-dot"></div>
+          <div class="tl-label">Step 3 — Check (per question)</div>
+          <div class="tl-content"><code>checker.Check(officeApp, questionId, checkParams, tempFilePath)</code> — mỗi question isolated trong try/catch riêng. Một question lỗi không dừng các câu còn lại.</div>
+        </div>
+        <div class="tl-item">
+          <div class="tl-dot"></div>
+          <div class="tl-label">Step 4 — SafeCheck (inside checker)</div>
+          <div class="tl-content">Tất cả COM calls wrap trong <code>SafeCheck()</code>. <code>COMException</code> → <code>Passed=false</code> với error detail. Office có thể throw bất cứ lúc nào.</div>
+        </div>
+        <div class="tl-item">
+          <div class="tl-dot" style="border-color:#3fb950"></div>
+          <div class="tl-label">Step 5 — Output</div>
+          <div class="tl-content">Serialize <code>GradeResponse</code> → single-line JSON to stdout. Tauri đọc stdout và tính điểm.</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- COM vs XML decision -->
+    <div class="card" style="margin-top: 16px;">
+      <h3>COM vs Open XML SDK — Decision Rule</h3>
+      <div class="col-2">
+        <div>
+          <div class="badge badge-green" style="margin-bottom: 8px;">COM Automation [COM]</div>
+          <p style="font-size: 12px; color: #8b949e; margin-bottom: 8px;">Kết nối Office instance đang chạy qua <code>ComHelper.GetActive()</code></p>
+          <ul style="font-size: 12px; color: #c9d1d9; padding-left: 16px;">
+            <li>Volatile state: filter, freeze, sort view</li>
+            <li>Formatting: font, color, paragraph style</li>
+            <li>Charts, animations, transitions</li>
+            <li>Header/footer, track changes, comments</li>
+            <li><strong>~80% of all checkers</strong></li>
+          </ul>
+        </div>
+        <div>
+          <div class="badge badge-blue" style="margin-bottom: 8px;">Open XML SDK [XML]</div>
+          <p style="font-size: 12px; color: #8b949e; margin-bottom: 8px;">Đọc <code>temp_file_path</code> trực tiếp, không cần Office mở</p>
+          <ul style="font-size: 12px; color: #c9d1d9; padding-left: 16px;">
+            <li>SmartArt nodes (COM không expose đủ)</li>
+            <li>TOC structure, bookmarks, footnotes</li>
+            <li>File properties (category, title, keywords)</li>
+            <li>Media count in PPT</li>
+            <li><strong>~20% of checkers — escape hatch</strong></li>
+          </ul>
+        </div>
+      </div>
+      <div class="callout callout-yellow" style="margin-top: 12px;">
+        ⚠️ <strong>Never use XML diff</strong> — COM is primary. XML SDK is escape hatch ONLY for properties COM cannot expose.
+      </div>
+    </div>
+  </div>
+
+  <hr>
+
+  <!-- ═══ CHECKER REGISTRY ═══ -->
+  <div class="section">
+    <h2>📚 Full Checker Registry (CheckerRouter)</h2>
+
+    <!-- WORD -->
+    <div class="card" style="margin-bottom: 16px;">
+      <div class="detector-header" style="margin-bottom: 12px;">
+        <div class="app-icon app-icon-word">W</div>
+        <h3 style="margin:0">Word Checkers <span class="badge badge-blue">20 types</span></h3>
+      </div>
+      <div class="checker-grid">
+        <div class="checker-row"><span class="checker-type">word_range_format</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">Bold, italic, underline, font size/name/color, alignment</span></div>
+        <div class="checker-row"><span class="checker-type">word_paragraph_style</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">Style name (Heading 1, Normal, etc.) áp vào đoạn văn</span></div>
+        <div class="checker-row"><span class="checker-type">word_page_layout</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">Orientation, margins (cm), columns</span></div>
+        <div class="checker-row"><span class="checker-type">word_table</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">Table index, rows, columns, style, merged cells, repeat header</span></div>
+        <div class="checker-row"><span class="checker-type">word_find_text</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">Kiểm tra text có/không tồn tại trong document</span></div>
+        <div class="checker-row"><span class="checker-type">word_header_footer</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">Header hoặc footer text content</span></div>
+        <div class="checker-row"><span class="checker-type">word_section_break</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">Section index, start type (new_page, continuous, etc.)</span></div>
+        <div class="checker-row"><span class="checker-type">word_list</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">List type (bullet/numbered), level, anchor text</span></div>
+        <div class="checker-row"><span class="checker-type">word_track_changes</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">Track changes accepted/rejected</span></div>
+        <div class="checker-row"><span class="checker-type">word_image</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">Min image count, border/position params</span></div>
+        <div class="checker-row"><span class="checker-type">word_hyperlink</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">find_text + expected_url + occurrence index</span></div>
+        <div class="checker-row"><span class="checker-type">word_endnote</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">Anchor text, expected endnote text</span></div>
+        <div class="checker-row"><span class="checker-type">word_comment</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">Action (added/deleted), expected comment count</span></div>
+        <div class="checker-row"><span class="checker-type">word_mail_merge</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">is_main_document, main_doc_type (form_letters, etc.)</span></div>
+        <div class="checker-row"><span class="checker-type">word_document_protection</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">protection_type (read_only, comments, form_fields)</span></div>
+        <div class="checker-row"><span class="checker-type">word_file_property</span><span class="checker-tag tag-xml">XML</span><span class="checker-impl">property name (title, category, keywords, etc.), expected value</span></div>
+        <div class="checker-row"><span class="checker-type">word_toc</span><span class="checker-tag tag-xml">XML</span><span class="checker-impl">expected_exists (TOC field có tồn tại không)</span></div>
+        <div class="checker-row"><span class="checker-type">word_bookmark</span><span class="checker-tag tag-xml">XML</span><span class="checker-impl">Bookmark name, anchor text</span></div>
+        <div class="checker-row"><span class="checker-type">word_footnote</span><span class="checker-tag tag-xml">XML</span><span class="checker-impl">anchor_text, expected footnote text</span></div>
+        <div class="checker-row"><span class="checker-type">word_smartart</span><span class="checker-tag tag-xml">XML</span><span class="checker-impl">expected_texts (list of SmartArt node texts)</span></div>
+      </div>
+    </div>
+
+    <!-- EXCEL -->
+    <div class="card" style="margin-bottom: 16px;">
+      <div class="detector-header" style="margin-bottom: 12px;">
+        <div class="app-icon app-icon-excel">X</div>
+        <h3 style="margin:0">Excel Checkers <span class="badge badge-green">17 types</span></h3>
+      </div>
+      <div class="checker-grid">
+        <div class="checker-row"><span class="checker-type">excel_cell_value</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">sheet, cell ref (e.g. A1), expected value</span></div>
+        <div class="checker-row"><span class="checker-type">excel_cell_format</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">sheet, cell, expected props (bold, size, bg_color, h_align, wrap_text)</span></div>
+        <div class="checker-row"><span class="checker-type">excel_range_format</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">sheet, range (e.g. A1:C3), formatting properties</span></div>
+        <div class="checker-row"><span class="checker-type">excel_table</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">sheet, table name, style (e.g. TableStyleMedium2)</span></div>
+        <div class="checker-row"><span class="checker-type">excel_chart</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">sheet, chart_name, checks dict (chart_type, has_title, legend_visible)</span></div>
+        <div class="checker-row"><span class="checker-type">excel_named_range</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">name, refers_to (e.g. Sheet1!$A$1:$C$10)</span></div>
+        <div class="checker-row"><span class="checker-type">excel_filter</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">sheet, column, criteria, table (if applicable)</span></div>
+        <div class="checker-row"><span class="checker-type">excel_sort</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">sheet, table, column, order (ascending/descending)</span></div>
+        <div class="checker-row"><span class="checker-type">excel_freeze</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">sheet, frozen_rows, frozen_cols</span></div>
+        <div class="checker-row"><span class="checker-type">excel_print</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">sheet, print_area (e.g. A1:F20)</span></div>
+        <div class="checker-row"><span class="checker-type">excel_conditional_fmt</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">sheet, range, min_rules, rules array (type, operator, formula1)</span></div>
+        <div class="checker-row"><span class="checker-type">excel_sparkline</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">sheet, location cell, type (line/column/win_loss)</span></div>
+        <div class="checker-row"><span class="checker-type">excel_formula</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">sheet, cell, expected formula (e.g. =SUM(A1:A10))</span></div>
+        <div class="checker-row"><span class="checker-type">excel_pivot_table</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">sheet, name, row_field, column_field, value_field</span></div>
+        <div class="checker-row"><span class="checker-type">excel_data_validation</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">sheet, cell, type (list/whole/decimal/text_length), formula1</span></div>
+        <div class="checker-row"><span class="checker-type">excel_sheet</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">Sheet name (added or renamed)</span></div>
+        <div class="checker-row"><span class="checker-type">excel_file_property</span><span class="checker-tag tag-xml">XML</span><span class="checker-impl">property (title, category, keywords), expected value</span></div>
+      </div>
+    </div>
+
+    <!-- PPT -->
+    <div class="card">
+      <div class="detector-header" style="margin-bottom: 12px;">
+        <div class="app-icon app-icon-ppt">P</div>
+        <h3 style="margin:0">PowerPoint Checkers <span class="badge badge-orange">17 types</span></h3>
+      </div>
+      <div class="checker-grid">
+        <div class="checker-row"><span class="checker-type">ppt_slide</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">expected_count (total slides)</span></div>
+        <div class="checker-row"><span class="checker-type">ppt_slide_text</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">slide_index, expected_text</span></div>
+        <div class="checker-row"><span class="checker-type">ppt_shape_effect</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">slide_index, shape_filter, effect_type, properties dict</span></div>
+        <div class="checker-row"><span class="checker-type">ppt_shape_position</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">slide_index, shape_name, left/top/width/height (pt)</span></div>
+        <div class="checker-row"><span class="checker-type">ppt_shape_group</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">slide_index, group_name, min_items</span></div>
+        <div class="checker-row"><span class="checker-type">ppt_animation</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">slide_index, shape_name, effect_type, direction, duration</span></div>
+        <div class="checker-row"><span class="checker-type">ppt_transition</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">apply_to (slide index or "all"), type, duration (s)</span></div>
+        <div class="checker-row"><span class="checker-type">ppt_chart</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">slide_index, has_chart, chart_type, has_title, legend_visible</span></div>
+        <div class="checker-row"><span class="checker-type">ppt_table</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">slide_index, rows, columns</span></div>
+        <div class="checker-row"><span class="checker-type">ppt_zoom</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">slide_index, exists</span></div>
+        <div class="checker-row"><span class="checker-type">ppt_section</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">expected_count, name (first new section)</span></div>
+        <div class="checker-row"><span class="checker-type">ppt_master</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">layout_count (number of slide layouts in master)</span></div>
+        <div class="checker-row"><span class="checker-type">ppt_shape_fill</span><span class="checker-tag tag-com">COM</span><span class="checker-impl">slide_index, shape_name, fill_type (solid/gradient/none), color</span></div>
+        <div class="checker-row"><span class="checker-type">ppt_smartart</span><span class="checker-tag tag-xml">XML</span><span class="checker-impl">slide_index, expected_texts (SmartArt node texts)</span></div>
+        <div class="checker-row"><span class="checker-type">ppt_media</span><span class="checker-tag tag-xml">XML</span><span class="checker-impl">expected_count (media files embedded)</span></div>
+        <div class="checker-row"><span class="checker-type">ppt_file_property</span><span class="checker-tag tag-xml">XML</span><span class="checker-impl">property (title, category), expected value</span></div>
+        <div class="checker-row"><span class="checker-type">ppt_ink_highlight</span><span class="checker-tag tag-fs" style="background:#4c1d1d;color:#f85149;border-color:#f85149">AUTO</span><span class="checker-impl">Always passes — ink annotation binary blob không verifiable</span></div>
+      </div>
+
+      <div style="margin-top: 12px;">
+        <div class="badge badge-blue" style="margin-right: 6px;">Common</div>
+        <span style="font-size: 12px; color: #8b949e;">Shared với tất cả apps:</span>
+        <span style="font-family: monospace; font-size: 12px; color: #a5d6ff; margin-left: 8px;">file_exists</span>
+        <span style="font-size: 12px; color: #8b949e;"> — kiểm tra file tồn tại tại đường dẫn</span>
+      </div>
+    </div>
+  </div>
+
+  <hr>
+
+  <!-- ═══ JSON BRIDGE ═══ -->
+  <div class="section">
+    <h2>🔗 JSON Bridge — Cách DiffEngine → GradingAgent nói chuyện</h2>
+    <div class="card">
+      <p style="color:#8b949e; font-size: 13px; margin-bottom: 16px;">
+        DiffEngine output <code>check_type + check_params</code>. Admin review và lưu vào DB. Khi thi, payload được build từ DB và gửi cho GradingAgent.
+        Đây là sợi dây kết nối hai hệ thống.
+      </p>
+      <div class="col-2">
+        <div>
+          <h3 style="margin-bottom: 8px;">DiffEngine output</h3>
+          <pre><span class="cmt">// Word — hyperlink</span>
+{
+  <span class="str">"check_type"</span>: <span class="str">"word_hyperlink"</span>,
+  <span class="str">"check_params"</span>: {
+    <span class="str">"find_text"</span>: <span class="str">"Lakewood"</span>,
+    <span class="str">"expected_url"</span>: <span class="str">"https://example.com"</span>
+  },
+  <span class="str">"confidence"</span>: <span class="num">1.0</span>
+}
+
+<span class="cmt">// Excel — freeze pane</span>
+{
+  <span class="str">"check_type"</span>: <span class="str">"excel_freeze"</span>,
+  <span class="str">"check_params"</span>: {
+    <span class="str">"sheet"</span>: <span class="str">"Sales"</span>,
+    <span class="str">"frozen_rows"</span>: <span class="num">1</span>
+  },
+  <span class="str">"confidence"</span>: <span class="num">1.0</span>
+}</pre>
+        </div>
+        <div>
+          <h3 style="margin-bottom: 8px;">GradingAgent input (same params)</h3>
+          <pre><span class="cmt">// Trong payload questions array:</span>
+{
+  <span class="str">"id"</span>: <span class="str">"q-uuid-1"</span>,
+  <span class="str">"check_type"</span>: <span class="str">"word_hyperlink"</span>,
+  <span class="str">"check_params"</span>: {
+    <span class="str">"find_text"</span>: <span class="str">"Lakewood"</span>,
+    <span class="str">"expected_url"</span>: <span class="str">"https://example.com"</span>
+  }
+}
+
+<span class="cmt">// GradingAgent trả về:</span>
+{
+  <span class="str">"question_id"</span>: <span class="str">"q-uuid-1"</span>,
+  <span class="str">"passed"</span>: <span class="kw">true</span>,
+  <span class="str">"detail"</span>: <span class="kw">null</span>
+}</pre>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <hr>
+
+  <!-- ═══ KEY DESIGN DECISIONS ═══ -->
+  <div class="section">
+    <h2>🏛️ Key Design Decisions</h2>
+    <div class="col-2">
+      <div class="card">
+        <h3>DiffEngine — Tại sao Open XML SDK, không COM?</h3>
+        <p style="color:#8b949e; font-size: 13px; margin-top: 8px;">
+          DiffEngine là tool cho <strong>admin offline</strong>. Nếu dùng COM thì cần Office mở,
+          không thể chạy headless, không thể parallelize. Open XML SDK đọc file .docx/.xlsx/.pptx
+          như zip archive — nhanh, portable, không cần Office.
+        </p>
+      </div>
+      <div class="card">
+        <h3>GradingAgent — Tại sao COM chính, Open XML phụ?</h3>
+        <p style="color:#8b949e; font-size: 13px; margin-top: 8px;">
+          Volatile state (filter state, sort order, freeze) <strong>không được lưu vào disk</strong>
+          giữa các thao tác. Chỉ COM mới nhìn thấy live state của Office.
+          Open XML SDK chỉ đọc được những gì đã save xuống file.
+        </p>
+      </div>
+      <div class="card">
+        <h3>Checkers — Tại sao stateless singleton?</h3>
+        <p style="color:#8b949e; font-size: 13px; margin-top: 8px;">
+          CheckerRouter tạo mỗi checker <strong>một lần</strong>, reuse qua tất cả câu hỏi.
+          Per-question data được thread qua parameters. Không có shared mutable state →
+          thread-safe và memory efficient.
+        </p>
+      </div>
+      <div class="card">
+        <h3>GradingAgent — Tại sao [STAThread]?</h3>
+        <p style="color:#8b949e; font-size: 13px; margin-top: 8px;">
+          Office COM là STA (Single-Threaded Apartment) component.
+          <code>[STAThread]</code> là bắt buộc — không có nó, COM calls sẽ fail với
+          <code>RPC_E_WRONG_THREAD</code>. Không dùng PIA → late binding qua <code>dynamic</code> →
+          build được trên bất kỳ máy nào.
+        </p>
+      </div>
+    </div>
+  </div>
+
+  <!-- Footer -->
+  <div style="text-align: center; color: #484f58; font-size: 12px; padding-top: 24px; border-top: 1px solid #21262d;">
+    Generated 2026-06-20 · Gemtrix / design/reference-based-grading branch
+  </div>
+
+</div>
+</body>
+</html>

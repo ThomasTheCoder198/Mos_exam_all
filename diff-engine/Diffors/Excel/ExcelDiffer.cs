@@ -7,27 +7,31 @@ namespace DiffEngine.Diffors.Excel;
 /// <summary>
 /// Diffs two .xlsx files using the Open XML SDK. No COM; no Office required.
 /// </summary>
-public sealed class ExcelDiffer : IDocDiffer
+public sealed class ExcelDiffer : DocDifferBase<SpreadsheetDocument>
 {
-    public List<DiffResult> Diff(string originalPath, string answerPath)
-    {
-        using var orig = SpreadsheetDocument.Open(originalPath, false);
-        using var ans  = SpreadsheetDocument.Open(answerPath,  false);
+    protected override SpreadsheetDocument OpenDoc(string path)
+        => SpreadsheetDocument.Open(path, false);
 
+    protected override IEnumerable<DiffResult?> RunDetectors(SpreadsheetDocument orig, SpreadsheetDocument ans)
+    {
         var results = new List<DiffResult?>();
         results.Add(DetectNamedRange(orig, ans));
         results.Add(DetectPrintArea(orig, ans));
         results.Add(DetectFreeze(orig, ans));
         results.Add(DetectFilter(orig, ans));
+        results.Add(DetectSort(orig, ans));
         results.Add(DetectCellValue(orig, ans));
         results.Add(DetectTable(orig, ans));
         results.Add(DetectCellFormat(orig, ans));
         results.Add(DetectConditionalFmt(orig, ans));
         results.Add(DetectChart(orig, ans));
         results.Add(DetectSparkline(orig, ans));
-        results.Add(DetectFileProperty(orig, ans));
-
-        return results.Where(r => r != null).Cast<DiffResult>().ToList();
+        results.Add(DiffUtils.DetectFileProperty(orig, ans, "excel_file_property"));
+        results.Add(DetectSheet(orig, ans));
+        results.Add(DetectFormula(orig, ans));
+        results.Add(DetectPivotTable(orig, ans));
+        results.Add(DetectDataValidation(orig, ans));
+        return results;
     }
 
     // ─── Named Ranges ────────────────────────────────────────────────────────
@@ -296,20 +300,35 @@ public sealed class ExcelDiffer : IDocDiffer
     {
         var origTables = GetTableNames(orig);
         var ansTables  = GetTableNames(ans);
-        var added = ansTables.Where(t => !origTables.ContainsKey(t.Key)).ToList();
-        if (added.Count == 0) return null;
 
-        var first = added[0];
-        return new DiffResult(
-            "excel_table",
-            new() { ["sheet"] = first.Value.Sheet, ["table_name"] = first.Key },
-            Confidence: 0.9
-        );
+        // New table added
+        var added = ansTables.Where(t => !origTables.ContainsKey(t.Key)).ToList();
+        if (added.Count > 0)
+        {
+            var first = added[0];
+            var cp = new Dictionary<string, object?> { ["sheet"] = first.Value.Sheet, ["table"] = first.Key };
+            if (first.Value.Style != null) cp["style"] = first.Value.Style;
+            return new DiffResult("excel_table", cp, Confidence: 0.9);
+        }
+
+        // Existing table style changed
+        foreach (var kvp in ansTables)
+        {
+            if (!origTables.TryGetValue(kvp.Key, out var origInfo)) continue;
+            if (kvp.Value.Style != null && kvp.Value.Style != origInfo.Style)
+            {
+                return new DiffResult("excel_table",
+                    new() { ["sheet"] = kvp.Value.Sheet, ["table"] = kvp.Key, ["style"] = kvp.Value.Style },
+                    Confidence: 0.9);
+            }
+        }
+
+        return null;
     }
 
-    private static Dictionary<string, (string Sheet, string Ref)> GetTableNames(SpreadsheetDocument doc)
+    private static Dictionary<string, (string Sheet, string Ref, string? Style)> GetTableNames(SpreadsheetDocument doc)
     {
-        var result = new Dictionary<string, (string, string)>(StringComparer.OrdinalIgnoreCase);
+        var result = new Dictionary<string, (string, string, string?)>(StringComparer.OrdinalIgnoreCase);
         var sheets = doc.WorkbookPart?.Workbook.Sheets?.Elements<Sheet>().ToList() ?? [];
 
         foreach (var sheet in sheets)
@@ -322,10 +341,11 @@ public sealed class ExcelDiffer : IDocDiffer
 
             foreach (var tblPart in wsPart.TableDefinitionParts)
             {
-                string tblName = tblPart.Table.Name?.Value ?? string.Empty;
-                string tblRef  = tblPart.Table.Reference?.Value ?? string.Empty;
+                string tblName  = tblPart.Table.Name?.Value ?? string.Empty;
+                string tblRef   = tblPart.Table.Reference?.Value ?? string.Empty;
+                string? tblStyle = tblPart.Table.TableStyleInfo?.Name?.Value;
                 if (!string.IsNullOrEmpty(tblName))
-                    result[tblName] = (sheetName, tblRef);
+                    result[tblName] = (sheetName, tblRef, tblStyle);
             }
         }
         return result;
@@ -394,7 +414,7 @@ public sealed class ExcelDiffer : IDocDiffer
                 if (expected.Count == 0) continue;
 
                 return new DiffResult(
-                    "excel_range_format",
+                    "excel_cell_format",
                     new() { ["sheet"] = sheetName, ["cell"] = cellRef, ["expected"] = expected },
                     Confidence: 0.85,
                     ManualReviewHint: "Only differing properties are emitted; add others if the checker must verify unchanged values too"
@@ -701,27 +721,316 @@ public sealed class ExcelDiffer : IDocDiffer
         return result;
     }
 
-    // ─── File Properties ─────────────────────────────────────────────────────
+    // ─── Sort ────────────────────────────────────────────────────────────────
 
-    private static DiffResult? DetectFileProperty(SpreadsheetDocument orig, SpreadsheetDocument ans)
+    private static DiffResult? DetectSort(SpreadsheetDocument orig, SpreadsheetDocument ans)
     {
-        foreach (var prop in new[] { "category", "title", "subject", "keywords", "description" })
+        var origSS = GetSharedStrings(orig);
+        var ansSS  = GetSharedStrings(ans);
+        var sheets = ans.WorkbookPart?.Workbook.Sheets?.Elements<Sheet>().ToList() ?? [];
+
+        foreach (var sheet in sheets)
         {
-            string? o = GetCoreProp(orig, prop);
-            string? a = GetCoreProp(ans,  prop);
-            if (!string.IsNullOrEmpty(a) && !string.Equals(o?.Trim(), a.Trim(), StringComparison.OrdinalIgnoreCase))
-                return new DiffResult("excel_file_property", new() { ["property"] = prop, ["expected"] = a });
+            string? id = sheet.Id?.Value;
+            if (id == null) continue;
+            string sheetName = sheet.Name?.Value ?? string.Empty;
+
+            var ansPart = ans.WorkbookPart?.GetPartById(id) as WorksheetPart;
+            if (ansPart == null) continue;
+
+            var origSheet = orig.WorkbookPart?.Workbook.Sheets?.Elements<Sheet>()
+                .FirstOrDefault(s => string.Equals(s.Name?.Value, sheetName, StringComparison.OrdinalIgnoreCase));
+            var origPart = origSheet?.Id?.Value is string origId
+                ? orig.WorkbookPart?.GetPartById(origId) as WorksheetPart
+                : null;
+            if (origPart == null) continue;
+
+            foreach (var ansTblPart in ansPart.TableDefinitionParts)
+            {
+                string tableName = ansTblPart.Table.Name?.Value ?? string.Empty;
+                var origTblPart  = origPart.TableDefinitionParts
+                    .FirstOrDefault(t => string.Equals(t.Table.Name?.Value, tableName, StringComparison.OrdinalIgnoreCase));
+                if (origTblPart == null) continue;
+
+                var ansData  = GetTableData(ansPart,  ansTblPart,  ansSS);
+                var origData = GetTableData(origPart, origTblPart, origSS);
+                if (ansData == null || origData == null || ansData.Rows.Count < 2) continue;
+
+                // If row content is unchanged and order is unchanged → no sort happened
+                var origRowKeys = origData.Rows.Select(r => string.Join("\t", r)).ToList();
+                var ansRowKeys  = ansData.Rows.Select(r  => string.Join("\t", r)).ToList();
+                if (origRowKeys.SequenceEqual(ansRowKeys)) continue;
+
+                // Same rows, different order → sort detected
+                if (!origRowKeys.ToHashSet().SetEquals(ansRowKeys.ToHashSet())) continue;
+
+                for (int colIdx = 0; colIdx < ansData.Headers.Count; colIdx++)
+                {
+                    var values = ansData.Rows.Select(r => colIdx < r.Count ? r[colIdx] : "").ToList();
+                    if (DiffUtils.IsAscending(values))
+                        return new DiffResult("excel_sort",
+                            new() { ["sheet"] = sheetName, ["table"] = tableName,
+                                    ["column"] = ansData.Headers[colIdx], ["order"] = "ascending" },
+                            Confidence: 0.85,
+                            ManualReviewHint: "Verify column name matches exactly");
+                    if (DiffUtils.IsDescending(values))
+                        return new DiffResult("excel_sort",
+                            new() { ["sheet"] = sheetName, ["table"] = tableName,
+                                    ["column"] = ansData.Headers[colIdx], ["order"] = "descending" },
+                            Confidence: 0.85,
+                            ManualReviewHint: "Verify column name matches exactly");
+                }
+            }
         }
         return null;
     }
 
-    private static string? GetCoreProp(SpreadsheetDocument doc, string prop) => prop switch
+    private record TableData(List<string> Headers, List<List<string>> Rows);
+
+    private static TableData? GetTableData(WorksheetPart wsPart, TableDefinitionPart tblPart, List<string> sharedStrings)
     {
-        "category"    => doc.PackageProperties.Category,
-        "title"       => doc.PackageProperties.Title,
-        "subject"     => doc.PackageProperties.Subject,
-        "keywords"    => doc.PackageProperties.Keywords,
-        "description" => doc.PackageProperties.Description,
-        _             => null,
-    };
+        string refStr = tblPart.Table.Reference?.Value?.Replace("$", "") ?? string.Empty;
+        var parts = refStr.Split(':');
+        if (parts.Length != 2) return null;
+
+        int startCol = CellColIndex(parts[0]);
+        int endCol   = CellColIndex(parts[1]);
+        int startRow = CellRowIndex(parts[0]);
+        int endRow   = CellRowIndex(parts[1]);
+        if (startCol == 0 || startRow == 0) return null;
+
+        var cells = new Dictionary<(int row, int col), string>();
+        foreach (var row in wsPart.Worksheet.Descendants<Row>())
+        {
+            int rowIdx = (int)(row.RowIndex?.Value ?? 0u);
+            if (rowIdx < startRow || rowIdx > endRow) continue;
+            foreach (var cell in row.Elements<Cell>())
+            {
+                string? cr = cell.CellReference?.Value;
+                if (cr == null) continue;
+                int col = CellColIndex(cr);
+                if (col < startCol || col > endCol) continue;
+                cells[(rowIdx, col)] = ResolveCellValue(cell, sharedStrings);
+            }
+        }
+
+        var headers = Enumerable.Range(startCol, endCol - startCol + 1)
+            .Select(c => cells.GetValueOrDefault((startRow, c), string.Empty))
+            .ToList();
+
+        var rows = Enumerable.Range(startRow + 1, endRow - startRow)
+            .Select(r => Enumerable.Range(startCol, endCol - startCol + 1)
+                .Select(c => cells.GetValueOrDefault((r, c), string.Empty))
+                .ToList())
+            .ToList();
+
+        return new TableData(headers, rows);
+    }
+
+    private static int CellColIndex(string cellRef)
+    {
+        int result = 0;
+        foreach (char c in cellRef)
+        {
+            if (!char.IsLetter(c)) break;
+            result = result * 26 + (char.ToUpper(c) - 'A' + 1);
+        }
+        return result;
+    }
+
+    private static int CellRowIndex(string cellRef)
+    {
+        string num = new string(cellRef.SkipWhile(char.IsLetter).ToArray());
+        return int.TryParse(num, out int r) ? r : 0;
+    }
+
+    // ─── Sheet (new / renamed / reordered) ───────────────────────────────────
+
+    private static DiffResult? DetectSheet(SpreadsheetDocument orig, SpreadsheetDocument ans)
+    {
+        var origNames = GetSheetNames(orig);
+        var ansNames  = GetSheetNames(ans);
+
+        var added = ansNames.Except(origNames, StringComparer.OrdinalIgnoreCase).ToList();
+        if (added.Count > 0)
+            return new DiffResult("excel_sheet", new() { ["name"] = added[0] }, Confidence: 0.95);
+
+        // Same count, different name at same position → rename
+        if (origNames.Count == ansNames.Count)
+        {
+            for (int i = 0; i < origNames.Count; i++)
+            {
+                if (!string.Equals(origNames[i], ansNames[i], StringComparison.OrdinalIgnoreCase))
+                    return new DiffResult(
+                        "excel_sheet",
+                        new() { ["name"] = ansNames[i] },
+                        Confidence: 0.9,
+                        ManualReviewHint: $"Possibly renamed from '{origNames[i]}'; verify intended sheet name"
+                    );
+            }
+        }
+
+        return null;
+    }
+
+    private static List<string> GetSheetNames(SpreadsheetDocument doc)
+        => doc.WorkbookPart?.Workbook.Sheets?.Elements<Sheet>()
+            .Select(s => s.Name?.Value ?? string.Empty)
+            .ToList() ?? [];
+
+    // ─── Formula ─────────────────────────────────────────────────────────────
+
+    private static DiffResult? DetectFormula(SpreadsheetDocument orig, SpreadsheetDocument ans)
+    {
+        var sheets = ans.WorkbookPart?.Workbook.Sheets?.Elements<Sheet>().ToList() ?? [];
+
+        foreach (var sheet in sheets)
+        {
+            string? id = sheet.Id?.Value;
+            if (id == null) continue;
+            string sheetName = sheet.Name?.Value ?? string.Empty;
+
+            var ansPart = ans.WorkbookPart?.GetPartById(id) as WorksheetPart;
+            if (ansPart == null) continue;
+
+            var origSheet = orig.WorkbookPart?.Workbook.Sheets?.Elements<Sheet>()
+                .FirstOrDefault(s => string.Equals(s.Name?.Value, sheetName, StringComparison.OrdinalIgnoreCase));
+            var origPart = origSheet?.Id?.Value is string origId
+                ? orig.WorkbookPart?.GetPartById(origId) as WorksheetPart
+                : null;
+
+            var origFormulas = GetCellFormulas(origPart);
+
+            foreach (var (cellRef, formula) in GetCellFormulas(ansPart))
+            {
+                origFormulas.TryGetValue(cellRef, out string? origFormula);
+                if (string.Equals(formula, origFormula, StringComparison.OrdinalIgnoreCase)) continue;
+
+                return new DiffResult(
+                    "excel_formula",
+                    new() { ["sheet"] = sheetName, ["cell"] = cellRef, ["expected"] = "=" + formula },
+                    Confidence: 0.85
+                );
+            }
+        }
+        return null;
+    }
+
+    private static Dictionary<string, string> GetCellFormulas(WorksheetPart? wsp)
+    {
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (wsp == null) return result;
+        var sheetData = wsp.Worksheet.GetFirstChild<SheetData>();
+        if (sheetData == null) return result;
+        foreach (var cell in sheetData.Descendants<Cell>())
+        {
+            string? formula = cell.CellFormula?.Text?.Trim();
+            if (string.IsNullOrEmpty(formula)) continue;
+            string? cellRef = cell.CellReference?.Value;
+            if (cellRef != null) result[cellRef] = formula;
+        }
+        return result;
+    }
+
+    // ─── Pivot Table ─────────────────────────────────────────────────────────
+
+    private static DiffResult? DetectPivotTable(SpreadsheetDocument orig, SpreadsheetDocument ans)
+    {
+        // Count pivot caches added at workbook level
+        int origCaches = orig.WorkbookPart?.Workbook.Elements()
+            .FirstOrDefault(e => e.LocalName == "pivotCaches")?.Elements().Count() ?? 0;
+        int ansCaches  = ans.WorkbookPart?.Workbook.Elements()
+            .FirstOrDefault(e => e.LocalName == "pivotCaches")?.Elements().Count() ?? 0;
+        if (ansCaches <= origCaches) return null;
+
+        // Find the sheet with the new pivot table part
+        var sheets = ans.WorkbookPart?.Workbook.Sheets?.Elements<Sheet>().ToList() ?? [];
+        foreach (var sheet in sheets)
+        {
+            string? id = sheet.Id?.Value;
+            if (id == null) continue;
+            var ansPart = ans.WorkbookPart?.GetPartById(id) as WorksheetPart;
+            if (ansPart == null) continue;
+
+            var ansPivots = ansPart.Parts.Where(p => p.OpenXmlPart is PivotTablePart).ToList();
+            if (ansPivots.Count == 0) continue;
+
+            string sheetName = sheet.Name?.Value ?? string.Empty;
+            var origSheet    = orig.WorkbookPart?.Workbook.Sheets?.Elements<Sheet>()
+                .FirstOrDefault(s => string.Equals(s.Name?.Value, sheetName, StringComparison.OrdinalIgnoreCase));
+            var origPart     = origSheet?.Id?.Value is string origId
+                ? orig.WorkbookPart?.GetPartById(origId) as WorksheetPart
+                : null;
+            int origPivots   = origPart?.Parts.Count(p => p.OpenXmlPart is PivotTablePart) ?? 0;
+
+            if (ansPivots.Count <= origPivots) continue;
+
+            var newPt     = ansPivots.Skip(origPivots).First().OpenXmlPart as PivotTablePart;
+            string? ptName = newPt?.PivotTableDefinition?.Name?.Value;
+
+            var cp = new Dictionary<string, object?> { ["sheet"] = sheetName };
+            if (!string.IsNullOrEmpty(ptName)) cp["name"] = ptName;
+
+            return new DiffResult(
+                "excel_pivot_table", cp, Confidence: 0.85,
+                ManualReviewHint: "Add row_field, column_field, value_field to narrow the check"
+            );
+        }
+        return null;
+    }
+
+    // ─── Data Validation ─────────────────────────────────────────────────────
+
+    private static DiffResult? DetectDataValidation(SpreadsheetDocument orig, SpreadsheetDocument ans)
+    {
+        var sheets = ans.WorkbookPart?.Workbook.Sheets?.Elements<Sheet>().ToList() ?? [];
+
+        foreach (var sheet in sheets)
+        {
+            string? id = sheet.Id?.Value;
+            if (id == null) continue;
+            string sheetName = sheet.Name?.Value ?? string.Empty;
+
+            var ansPart = ans.WorkbookPart?.GetPartById(id) as WorksheetPart;
+            if (ansPart == null) continue;
+
+            var ansRules = ansPart.Worksheet.Elements()
+                .FirstOrDefault(e => e.LocalName == "dataValidations")
+                ?.Elements().ToList() ?? [];
+            if (ansRules.Count == 0) continue;
+
+            var origSheet = orig.WorkbookPart?.Workbook.Sheets?.Elements<Sheet>()
+                .FirstOrDefault(s => string.Equals(s.Name?.Value, sheetName, StringComparison.OrdinalIgnoreCase));
+            var origPart = origSheet?.Id?.Value is string origId
+                ? orig.WorkbookPart?.GetPartById(origId) as WorksheetPart
+                : null;
+            int origCount = origPart?.Worksheet.Elements()
+                .FirstOrDefault(e => e.LocalName == "dataValidations")
+                ?.Elements().Count() ?? 0;
+
+            if (ansRules.Count <= origCount) continue;
+
+            var newRule = ansRules.Skip(origCount).First();
+            string? typeAttr  = newRule.GetAttribute("type",  "").Value;
+            string? sqrefAttr = newRule.GetAttribute("sqref", "").Value;
+            string? formula1  = newRule.Elements()
+                .FirstOrDefault(e => e.LocalName == "formula1")?.InnerText;
+
+            string firstCell = sqrefAttr?.Split(' ')[0].Split(':')[0] ?? string.Empty;
+            string mappedType = typeAttr switch
+            {
+                "textLength" => "text_length",
+                _            => typeAttr ?? string.Empty,
+            };
+
+            var cp = new Dictionary<string, object?> { ["sheet"] = sheetName };
+            if (!string.IsNullOrEmpty(firstCell)) cp["cell"] = firstCell;
+            if (!string.IsNullOrEmpty(mappedType)) cp["type"] = mappedType;
+            if (!string.IsNullOrEmpty(formula1))   cp["formula1"] = formula1;
+
+            return new DiffResult("excel_data_validation", cp, Confidence: 0.9);
+        }
+        return null;
+    }
+
 }

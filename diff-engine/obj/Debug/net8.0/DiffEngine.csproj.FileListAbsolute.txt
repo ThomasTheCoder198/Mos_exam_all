@@ -17,3 +17,4 @@ T:\Gemtrix-clone\diff-engine\obj\Debug\net8.0\refint\DiffEngine.dll
 T:\Gemtrix-clone\diff-engine\obj\Debug\net8.0\DiffEngine.pdb
 T:\Gemtrix-clone\diff-engine\obj\Debug\net8.0\DiffEngine.genruntimeconfig.cache
 T:\Gemtrix-clone\diff-engine\obj\Debug\net8.0\ref\DiffEngine.dll
+T:\Gemtrix-clone\diff-engine\obj\Debug\net8.0\DiffEngine.sourcelink.json

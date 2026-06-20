@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("DiffEngine")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+85c765a8637a311bac0c33abdb3348ad37809ca7")]
 [assembly: System.Reflection.AssemblyProductAttribute("DiffEngine")]
 [assembly: System.Reflection.AssemblyTitleAttribute("DiffEngine")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]

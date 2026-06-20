@@ -8,13 +8,13 @@ namespace DiffEngine.Diffors.Ppt;
 /// <summary>
 /// Diffs two .pptx files using the Open XML SDK. No COM; no Office required.
 /// </summary>
-public sealed class PptDiffer : IDocDiffer
+public sealed class PptDiffer : DocDifferBase<PresentationDocument>
 {
-    public List<DiffResult> Diff(string originalPath, string answerPath)
-    {
-        using var orig = PresentationDocument.Open(originalPath, false);
-        using var ans  = PresentationDocument.Open(answerPath,  false);
+    protected override PresentationDocument OpenDoc(string path)
+        => PresentationDocument.Open(path, false);
 
+    protected override IEnumerable<DiffResult?> RunDetectors(PresentationDocument orig, PresentationDocument ans)
+    {
         var results = new List<DiffResult?>();
         results.Add(DetectSlideCount(orig, ans));
         results.Add(DetectTransition(orig, ans));
@@ -25,13 +25,14 @@ public sealed class PptDiffer : IDocDiffer
         results.Add(DetectAnimation(orig, ans));
         results.Add(DetectShapeEffect(orig, ans));
         results.Add(DetectShapeGroup(orig, ans));
+        results.Add(DetectShapePosition(orig, ans));
         results.Add(DetectChartInSlide(orig, ans));
         results.Add(DetectTableInSlide(orig, ans));
         results.Add(DetectZoom(orig, ans));
         results.Add(DetectSmartArtInSlide(orig, ans));
-        results.Add(DetectFileProperty(orig, ans));
-
-        return results.Where(r => r != null).Cast<DiffResult>().ToList();
+        results.Add(DiffUtils.DetectFileProperty(orig, ans, "ppt_file_property"));
+        results.Add(DetectShapeFill(orig, ans));
+        return results;
     }
 
     // ─── Slide Count ──────────────────────────────────────────────────────────
@@ -63,40 +64,50 @@ public sealed class PptDiffer : IDocDiffer
         bool allHaveNow = ansTransitions.All(t => t.HasTransition) && ansTransitions.Count > 0;
         if (allHadNone && allHaveNow)
         {
-            return new DiffResult(
-                "ppt_transition",
-                new() { ["apply_to"] = "all" },
-                Confidence: 0.9,
-                ManualReviewHint: "Add entry_effect integer (PpEntryEffect enum) if a specific transition type must be checked"
-            );
+            var cp = new Dictionary<string, object?> { ["apply_to"] = "all" };
+            var durs = ansTransitions.Where(t => t.DurationSec.HasValue)
+                .Select(t => t.DurationSec!.Value).Distinct().ToList();
+            if (durs.Count == 1) cp["duration"] = durs[0];
+            return new DiffResult("ppt_transition", cp, Confidence: 0.9,
+                ManualReviewHint: "Add entry_effect integer (PpEntryEffect enum) if a specific transition type must be checked");
         }
 
         for (int i = 0; i < Math.Min(origTransitions.Count, ansTransitions.Count); i++)
         {
             if (!origTransitions[i].HasTransition && ansTransitions[i].HasTransition)
             {
-                return new DiffResult(
-                    "ppt_transition",
-                    new() { ["apply_to"] = (object)(i + 1) },
-                    Confidence: 0.85,
-                    ManualReviewHint: "Add entry_effect integer if specific transition type must be checked"
-                );
+                var cp = new Dictionary<string, object?> { ["apply_to"] = (object)(i + 1) };
+                if (ansTransitions[i].DurationSec.HasValue) cp["duration"] = ansTransitions[i].DurationSec!.Value;
+                if (ansTransitions[i].TypeName != null) cp["type"] = ansTransitions[i].TypeName;
+                return new DiffResult("ppt_transition", cp, Confidence: 0.85,
+                    ManualReviewHint: "Add entry_effect integer if specific transition type must be checked");
             }
         }
 
         return null;
     }
 
-    private record SlideTransitionInfo(bool HasTransition);
+    private record SlideTransitionInfo(bool HasTransition, double? DurationSec, string? TypeName);
 
     private static List<SlideTransitionInfo> GetSlideTransitions(PresentationDocument doc)
     {
         var result = new List<SlideTransitionInfo>();
         foreach (var rId in GetSlideRIds(doc))
         {
-            var slidePart = doc.PresentationPart?.GetPartById(rId) as SlidePart;
-            bool hasTransition = slidePart?.Slide.Descendants<Transition>().Any() ?? false;
-            result.Add(new(hasTransition));
+            var slidePart  = doc.PresentationPart?.GetPartById(rId) as SlidePart;
+            var transition = slidePart?.Slide.Descendants<Transition>().FirstOrDefault();
+
+            double? durSec   = null;
+            string? typeName = null;
+            if (transition != null)
+            {
+                string durAttr = transition.GetAttribute("dur", "").Value;
+                if (int.TryParse(durAttr, out int durMs) && durMs > 0)
+                    durSec = Math.Round(durMs / 1000.0, 2);
+                typeName = transition.ChildElements.FirstOrDefault()?.LocalName;
+            }
+
+            result.Add(new(transition != null, durSec, typeName));
         }
         return result;
     }
@@ -237,16 +248,20 @@ public sealed class PptDiffer : IDocDiffer
                 ["shape_name"]  = anim.ShapeName,
             };
             if (anim.DurationSec.HasValue) cp["duration"] = anim.DurationSec.Value;
+            string? effectType = anim.PresetId.HasValue ? PresetIdToEffectType(anim.PresetId.Value) : null;
+            if (effectType != null) cp["effect_type"] = effectType;
 
             return new DiffResult(
-                "ppt_animation", cp, Confidence: 0.7,
-                ManualReviewHint: "Add effect_type (e.g. fly_in) and direction (e.g. from_left) from PowerPoint's Animation panel"
+                "ppt_animation", cp, Confidence: effectType != null ? 0.8 : 0.7,
+                ManualReviewHint: effectType == null
+                    ? $"presetID={anim.PresetId}; map to effect_type (e.g. fly_in) and add direction from PowerPoint's Animation panel"
+                    : "Add direction (e.g. from_left) from PowerPoint's Animation panel if required"
             );
         }
         return null;
     }
 
-    private record AnimInfo(int SlideIndex, string ShapeName, double? DurationSec);
+    private record AnimInfo(int SlideIndex, string ShapeName, double? DurationSec, int? PresetId);
 
     private static List<AnimInfo> GetAnimatedShapes(PresentationDocument doc)
     {
@@ -281,7 +296,8 @@ public sealed class PptDiffer : IDocDiffer
 
                 string shapeName = shapeMap.GetValueOrDefault(shapeId.Value, $"Shape {shapeId}");
                 double? dur      = FindAnimDuration(spTgt);
-                result.Add(new AnimInfo(i + 1, shapeName, dur));
+                int?    preset   = FindAnimPresetId(spTgt);
+                result.Add(new AnimInfo(i + 1, shapeName, dur, preset));
                 break; // one animation per slide is enough to confirm the detector fired
             }
         }
@@ -299,6 +315,27 @@ public sealed class PptDiffer : IDocDiffer
         }
         return null;
     }
+
+    private static int? FindAnimPresetId(ShapeTarget spTgt)
+    {
+        foreach (var ctn in spTgt.Ancestors<CommonTimeNode>())
+        {
+            int? id = ctn.PresetId?.Value;
+            if (id.HasValue && id.Value > 0) return id.Value;
+        }
+        return null;
+    }
+
+    private static string? PresetIdToEffectType(int presetId) => presetId switch
+    {
+        1  => "appear",
+        2  => "fly_in",
+        10 => "fade",
+        13 => "split",
+        22 => "wipe",
+        23 => "zoom",
+        _  => null,
+    };
 
     // ─── Shape Effects ────────────────────────────────────────────────────────
 
@@ -577,29 +614,83 @@ public sealed class PptDiffer : IDocDiffer
         return result;
     }
 
-    // ─── File Properties ─────────────────────────────────────────────────────
+    // ─── Shape Position ───────────────────────────────────────────────────────
 
-    private static DiffResult? DetectFileProperty(PresentationDocument orig, PresentationDocument ans)
+    private static DiffResult? DetectShapePosition(PresentationDocument orig, PresentationDocument ans)
     {
-        foreach (var prop in new[] { "category", "title", "subject", "keywords", "description" })
+        var origPos = GetShapePositions(orig);
+        var ansPos  = GetShapePositions(ans);
+
+        const long EMU_PER_PT = 12700L;
+        const long TOLERANCE  = 5L * EMU_PER_PT; // ±5 pt
+
+        foreach (var a in ansPos)
         {
-            string? o = GetCoreProp(orig, prop);
-            string? a = GetCoreProp(ans,  prop);
-            if (!string.IsNullOrEmpty(a) && !string.Equals(o?.Trim(), a.Trim(), StringComparison.OrdinalIgnoreCase))
-                return new DiffResult("ppt_file_property", new() { ["property"] = prop, ["expected"] = a });
+            var o = origPos.FirstOrDefault(p =>
+                p.SlideIndex == a.SlideIndex &&
+                string.Equals(p.ShapeName, a.ShapeName, StringComparison.OrdinalIgnoreCase));
+            if (o == null) continue;
+
+            bool xChanged  = Math.Abs(o.X  - a.X)  > TOLERANCE;
+            bool yChanged  = Math.Abs(o.Y  - a.Y)  > TOLERANCE;
+            bool cxChanged = Math.Abs(o.CX - a.CX) > TOLERANCE;
+            bool cyChanged = Math.Abs(o.CY - a.CY) > TOLERANCE;
+            if (!xChanged && !yChanged && !cxChanged && !cyChanged) continue;
+
+            var cp = new Dictionary<string, object?>
+            {
+                ["slide_index"] = (object)a.SlideIndex,
+                ["shape_name"]  = a.ShapeName,
+            };
+            if (xChanged)  cp["left"]   = Math.Round((double)a.X  / EMU_PER_PT, 1);
+            if (yChanged)  cp["top"]    = Math.Round((double)a.Y  / EMU_PER_PT, 1);
+            if (cxChanged) cp["width"]  = Math.Round((double)a.CX / EMU_PER_PT, 1);
+            if (cyChanged) cp["height"] = Math.Round((double)a.CY / EMU_PER_PT, 1);
+
+            return new DiffResult("ppt_shape_position", cp, Confidence: 0.85);
         }
         return null;
     }
 
-    private static string? GetCoreProp(PresentationDocument doc, string prop) => prop switch
+    private record ShapePosInfo(int SlideIndex, string ShapeName, long X, long Y, long CX, long CY);
+
+    private static List<ShapePosInfo> GetShapePositions(PresentationDocument doc)
     {
-        "category"    => doc.PackageProperties.Category,
-        "title"       => doc.PackageProperties.Title,
-        "subject"     => doc.PackageProperties.Subject,
-        "keywords"    => doc.PackageProperties.Keywords,
-        "description" => doc.PackageProperties.Description,
-        _             => null,
-    };
+        var result   = new List<ShapePosInfo>();
+        var slideRIds = GetSlideRIds(doc);
+
+        for (int i = 0; i < slideRIds.Count; i++)
+        {
+            var slidePart = doc.PresentationPart?.GetPartById(slideRIds[i]) as SlidePart;
+            if (slidePart == null) continue;
+
+            var tree = slidePart.Slide.CommonSlideData?.ShapeTree;
+            if (tree == null) continue;
+
+            foreach (var elem in tree.ChildElements)
+            {
+                if (elem.LocalName is not ("sp" or "pic" or "graphicFrame")) continue;
+
+                string? name = elem.Descendants()
+                    .FirstOrDefault(e => e.LocalName == "cNvPr")
+                    ?.GetAttribute("name", "").Value;
+                if (string.IsNullOrEmpty(name)) continue;
+
+                var off = elem.Descendants<A.Offset>().FirstOrDefault();
+                var ext = elem.Descendants<A.Extents>().FirstOrDefault();
+                if (off == null || ext == null) continue;
+
+                long x  = off.X?.Value  ?? 0L;
+                long y  = off.Y?.Value  ?? 0L;
+                long cx = ext.Cx?.Value ?? 0L;
+                long cy = ext.Cy?.Value ?? 0L;
+                if (cx == 0 && cy == 0) continue;
+
+                result.Add(new ShapePosInfo(i + 1, name, x, y, cx, cy));
+            }
+        }
+        return result;
+    }
 
     // ─── Shared helpers ───────────────────────────────────────────────────────
 
@@ -608,4 +699,82 @@ public sealed class PptDiffer : IDocDiffer
             .Select(s => s.RelationshipId?.Value ?? string.Empty)
             .Where(s => !string.IsNullOrEmpty(s))
             .ToList() ?? [];
+
+    // ─── Shape Fill ───────────────────────────────────────────────────────────
+
+    private static DiffResult? DetectShapeFill(PresentationDocument orig, PresentationDocument ans)
+    {
+        var slideRIds = GetSlideRIds(ans);
+        var origRIds  = GetSlideRIds(orig);
+
+        for (int i = 0; i < slideRIds.Count; i++)
+        {
+            var ansPart = ans.PresentationPart?.GetPartById(slideRIds[i]) as SlidePart;
+            if (ansPart == null) continue;
+
+            var origPart = i < origRIds.Count
+                ? orig.PresentationPart?.GetPartById(origRIds[i]) as SlidePart
+                : null;
+
+            var origFills = GetShapeFills(origPart);
+
+            foreach (var (shapeName, fillInfo) in GetShapeFills(ansPart))
+            {
+                origFills.TryGetValue(shapeName, out string? origFill);
+                if (string.Equals(fillInfo, origFill, StringComparison.OrdinalIgnoreCase)) continue;
+
+                // Parse the fill info string: "solid:#FF0000" or "gradient" or "none" etc.
+                string fillType   = fillInfo.Split(':')[0];
+                string? colorHex  = fillInfo.Contains(':') ? fillInfo.Split(':')[1] : null;
+
+                var cp = new Dictionary<string, object?>
+                {
+                    ["slide_index"] = (object)(i + 1),
+                    ["shape_name"]  = shapeName,
+                    ["fill_type"]   = fillType,
+                };
+                if (colorHex != null) cp["color"] = "#" + colorHex;
+
+                return new DiffResult("ppt_shape_fill", cp, Confidence: 0.9);
+            }
+        }
+        return null;
+    }
+
+    // Returns shape_name → fill descriptor ("solid:FF0000", "gradient", "none", etc.)
+    private static Dictionary<string, string> GetShapeFills(SlidePart? slidePart)
+    {
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (slidePart == null) return result;
+
+        var tree = slidePart.Slide.CommonSlideData?.ShapeTree;
+        if (tree == null) return result;
+
+        foreach (var shape in tree.Elements<Shape>())
+        {
+            string? name = shape.NonVisualShapeProperties?.NonVisualDrawingProperties?.Name?.Value;
+            if (string.IsNullOrEmpty(name)) continue;
+
+            var spPr = shape.ShapeProperties;
+            if (spPr == null) continue;
+
+            // Check for known fill types using LocalName (avoids A. alias conflicts)
+            var solidFill = spPr.Elements().FirstOrDefault(e => e.LocalName == "solidFill");
+            if (solidFill != null)
+            {
+                // Try to get hex color from <a:srgbClr val="FF0000"/>
+                string? hex = solidFill.Elements()
+                    .FirstOrDefault(e => e.LocalName == "srgbClr")
+                    ?.GetAttribute("val", "").Value;
+                result[name] = hex != null ? $"solid:{hex.ToUpperInvariant()}" : "solid";
+                continue;
+            }
+
+            if (spPr.Elements().Any(e => e.LocalName == "gradFill")) { result[name] = "gradient"; continue; }
+            if (spPr.Elements().Any(e => e.LocalName == "noFill"))   { result[name] = "none";     continue; }
+            if (spPr.Elements().Any(e => e.LocalName == "pattFill")) { result[name] = "pattern";  continue; }
+            if (spPr.Elements().Any(e => e.LocalName == "blipFill")) { result[name] = "picture";  continue; }
+        }
+        return result;
+    }
 }

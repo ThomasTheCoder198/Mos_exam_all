@@ -1,0 +1,11 @@
+Invoice No.	Purchase Date	Supplier	Item Code	Item Name	Description	Quantity	Unit Price ($)	Total Value ($)
+PN001	7/1/2025	HappyCrate Ltd.	ITM001	Play Mat	Play Gym	7341	35	"256,935"
+PN002	7/2/2025	Global Playhouse	ITM002	Eco Wood Wonders	Prestige	6890	41	"282,490"
+PN003	7/3/2025	HappyCrate Ltd.	ITM003	Adventure Zone	Cars	3127	18	"56,286"
+PN004	7/4/2025	HappyCrate Ltd.	ITM004	Cuddle Friends	Well-known characters	3000	65	"195,000"
+PN005	7/5/2025	EduSpark Group	ITM005	Ride-Along Buddies	Large	5216	27	"140,832"
+PN006	7/6/2025	HappyCrate Ltd.	ITM006	Mini Companions	Film characters	7632	34	"259,488"
+PN007	7/7/2025	Global Playhouse	ITM007	Dream Spinners	Animals	1190	16	"19,040"
+PN008	7/8/2025	EduSpark Group	ITM008	Storytime Shelf	9?12 Months	4489	50	"224,450"
+PN009	7/9/2025	HappyCrate Ltd.	ITM009	Little Learners	Interactive	6023	21	"126,483"
+PN010	7/10/2025	EduSpark Group	ITM010	Build & Create	Building Blocks ? Medium	3798	38	"144,324"

@@ -8,16 +8,16 @@ namespace DiffEngine.Diffors.Word;
 /// <summary>
 /// Diffs two .docx files using the Open XML SDK. No COM; no Office required.
 /// </summary>
-public sealed class WordDiffer : IDocDiffer
+public sealed class WordDiffer : DocDifferBase<WordprocessingDocument>
 {
-    public List<DiffResult> Diff(string originalPath, string answerPath)
-    {
-        using var orig = WordprocessingDocument.Open(originalPath, false);
-        using var ans  = WordprocessingDocument.Open(answerPath,  false);
+    protected override WordprocessingDocument OpenDoc(string path)
+        => WordprocessingDocument.Open(path, false);
 
+    protected override IEnumerable<DiffResult?> RunDetectors(WordprocessingDocument orig, WordprocessingDocument ans)
+    {
         var results = new List<DiffResult?>();
         results.Add(DetectHyperlink(orig, ans));
-        results.Add(DetectFileProperty(orig, ans));
+        results.Add(DiffUtils.DetectFileProperty(orig, ans, "word_file_property"));
         results.Add(DetectPageLayout(orig, ans));
         results.Add(DetectSectionBreak(orig, ans));
         results.Add(DetectBookmark(orig, ans));
@@ -34,8 +34,9 @@ public sealed class WordDiffer : IDocDiffer
         results.Add(DetectList(orig, ans));
         results.Add(DetectRangeFormat(orig, ans));
         results.Add(DetectFindText(orig, ans));
-
-        return results.Where(r => r != null).Cast<DiffResult>().ToList();
+        results.Add(DetectMailMerge(orig, ans));
+        results.Add(DetectDocumentProtection(orig, ans));
+        return results;
     }
 
     // ─── Hyperlink ────────────────────────────────────────────────────────────
@@ -244,7 +245,7 @@ public sealed class WordDiffer : IDocDiffer
                 string lType = GetListType(ans, ansNumPr);
                 return new DiffResult(
                     "word_list",
-                    new() { ["find_text"] = Truncate(text, 100), ["list_type"] = lType, ["level"] = (object)level },
+                    new() { ["find_text"] = DiffUtils.Truncate(text, 100), ["list_type"] = lType, ["level"] = (object)level },
                     Confidence: 0.9
                 );
             }
@@ -258,7 +259,7 @@ public sealed class WordDiffer : IDocDiffer
                 {
                     return new DiffResult(
                         "word_list",
-                        new() { ["find_text"] = Truncate(text, 100), ["level"] = (object)ansLevel },
+                        new() { ["find_text"] = DiffUtils.Truncate(text, 100), ["level"] = (object)ansLevel },
                         Confidence: 0.9
                     );
                 }
@@ -304,17 +305,29 @@ public sealed class WordDiffer : IDocDiffer
             var origPara = FindParaByText(origBody, text);
             if (origPara == null) continue;
 
+            // Skip paragraphs where the answer added a hyperlink — inserting a hyperlink
+            // restructures runs and produces apparent formatting changes that are artifacts.
+            int origLinks = origPara.Descendants<Hyperlink>().Count();
+            int ansLinks  = ansPara.Descendants<Hyperlink>().Count();
+            if (ansLinks > origLinks) continue;
+
             var origRpr = GetFirstRpr(origPara);
             var ansRpr  = GetFirstRpr(ansPara);
 
             var expected = new Dictionary<string, object?>();
             DiffRpr(origRpr, ansRpr, expected);
 
+            // Detect paragraph alignment change (checker supports "alignment" in expected)
+            string? origAlign = GetParaAlignment(origPara);
+            string? ansAlign  = GetParaAlignment(ansPara);
+            if (!string.Equals(origAlign, ansAlign, StringComparison.OrdinalIgnoreCase) && ansAlign != null)
+                expected["alignment"] = ansAlign;
+
             if (expected.Count > 0)
             {
                 return new DiffResult(
                     "word_range_format",
-                    new() { ["find_text"] = Truncate(text, 100), ["expected"] = expected },
+                    new() { ["find_text"] = DiffUtils.Truncate(text, 100), ["expected"] = expected },
                     Confidence: 0.85,
                     ManualReviewHint: text.Length > 80
                         ? "find_text was truncated; narrow it to a unique substring"
@@ -327,6 +340,21 @@ public sealed class WordDiffer : IDocDiffer
 
     private static RunProperties? GetFirstRpr(Paragraph para)
         => para.Elements<Run>().FirstOrDefault()?.RunProperties;
+
+    private static string? GetParaAlignment(Paragraph para)
+    {
+        // Use raw XML attribute — avoids CS9135 enum constant switch issue
+        string? attr = para.ParagraphProperties?.Justification
+            ?.GetAttribute("val", "http://schemas.openxmlformats.org/wordprocessingml/2006/main").Value;
+        return attr switch
+        {
+            "center" => "center",
+            "right"  => "right",
+            "both"   => "justify",
+            "left"   => "left",
+            _        => null,
+        };
+    }
 
     private static void DiffRpr(RunProperties? orig, RunProperties? ans, Dictionary<string, object?> expected)
     {
@@ -360,30 +388,6 @@ public sealed class WordDiffer : IDocDiffer
 
     private static double? ParseHalfPts(string? val)
         => val != null && double.TryParse(val, out double hp) ? hp / 2.0 : null;
-
-    // ─── File Properties ─────────────────────────────────────────────────────
-
-    private static DiffResult? DetectFileProperty(WordprocessingDocument orig, WordprocessingDocument ans)
-    {
-        foreach (var prop in new[] { "category", "title", "subject", "keywords", "description" })
-        {
-            string? o = GetCoreProp(orig, prop);
-            string? a = GetCoreProp(ans,  prop);
-            if (!string.IsNullOrEmpty(a) && !string.Equals(o?.Trim(), a.Trim(), StringComparison.OrdinalIgnoreCase))
-                return new DiffResult("word_file_property", new() { ["property"] = prop, ["expected"] = a });
-        }
-        return null;
-    }
-
-    private static string? GetCoreProp(WordprocessingDocument doc, string prop) => prop switch
-    {
-        "category"    => doc.PackageProperties.Category,
-        "title"       => doc.PackageProperties.Title,
-        "subject"     => doc.PackageProperties.Subject,
-        "keywords"    => doc.PackageProperties.Keywords,
-        "description" => doc.PackageProperties.Description,
-        _             => null,
-    };
 
     // ─── Page Layout ─────────────────────────────────────────────────────────
 
@@ -750,6 +754,79 @@ public sealed class WordDiffer : IDocDiffer
             .ToHashSet(StringComparer.Ordinal) ?? [];
     }
 
-    private static string Truncate(string s, int max)
-        => s.Length <= max ? s : s[..max];
+    // ─── Mail Merge ───────────────────────────────────────────────────────────
+
+    private static DiffResult? DetectMailMerge(WordprocessingDocument orig, WordprocessingDocument ans)
+    {
+        const string WNS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+
+        var origMerge = orig.MainDocumentPart?.DocumentSettingsPart?.Settings
+            ?.Elements().FirstOrDefault(e => e.LocalName == "mailMerge");
+        var ansMerge  = ans.MainDocumentPart?.DocumentSettingsPart?.Settings
+            ?.Elements().FirstOrDefault(e => e.LocalName == "mailMerge");
+
+        if (ansMerge == null) return null;  // no mail merge in answer
+        if (origMerge != null) return null; // was already configured before
+
+        var cp = new Dictionary<string, object?> { ["is_main_document"] = true };
+
+        // Extract <w:mainDocumentType w:val="formLetters"/>
+        var docTypeElem = ansMerge.Elements().FirstOrDefault(e => e.LocalName == "mainDocumentType");
+        string? typeVal = docTypeElem?.GetAttribute("val", WNS).Value;
+        string? mappedType = typeVal switch
+        {
+            "formLetters"   => "form_letters",
+            "mailingLabels" => "mailing_labels",
+            "envelopes"     => "envelopes",
+            "catalog"       => "catalog",
+            _               => null,
+        };
+        if (mappedType != null) cp["main_doc_type"] = mappedType;
+
+        return new DiffResult("word_mail_merge", cp, Confidence: 0.9);
+    }
+
+    // ─── Document Protection ─────────────────────────────────────────────────
+
+    private static DiffResult? DetectDocumentProtection(WordprocessingDocument orig, WordprocessingDocument ans)
+    {
+        const string WNS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+
+        var origSettings = orig.MainDocumentPart?.DocumentSettingsPart?.Settings;
+        var ansSettings  = ans.MainDocumentPart?.DocumentSettingsPart?.Settings;
+
+        var origProt = origSettings?.Elements().FirstOrDefault(e => e.LocalName == "documentProtection");
+        var ansProt  = ansSettings?.Elements().FirstOrDefault(e => e.LocalName == "documentProtection");
+
+        if (ansProt == null) return null;
+
+        string? editAttr        = ansProt.GetAttribute("edit", WNS).Value;
+        string? enforcementAttr = ansProt.GetAttribute("enforcement", WNS).Value;
+        bool enforced = enforcementAttr == "1";
+
+        // Skip if protection already existed with the same type
+        if (origProt != null)
+        {
+            string? origEdit = origProt.GetAttribute("edit", WNS).Value;
+            if (string.Equals(editAttr, origEdit, StringComparison.OrdinalIgnoreCase)) return null;
+        }
+
+        if (!enforced) return null;
+
+        string? protType = editAttr switch
+        {
+            "readOnly"       => "read_only",
+            "trackedChanges" => "no_changes",
+            "comments"       => "comments",
+            "forms"          => "form_fields",
+            _                => "read_only",
+        };
+
+        return new DiffResult(
+            "word_document_protection",
+            new() { ["protection_type"] = protType },
+            Confidence: 1.0
+        );
+    }
+
 }
